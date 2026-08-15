@@ -41,7 +41,6 @@ import csv
 import json
 import logging
 import math
-import sys
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -61,7 +60,6 @@ from HyPER.topology.plot_style import configure_matplotlib, save_figure as share
 from HyPER.topology.prediction_io import (
     coerce_source_indices,
     iter_hyper_prediction_parts,
-    load_hyper_prediction_output,
     read_h5_rows,
 )
 from HyPER.topology.joint_reco_plotting import (
@@ -867,7 +865,7 @@ def binary_roc(labels: np.ndarray, scores: np.ndarray) -> tuple[np.ndarray, np.n
     tpr = np.concatenate(([0.0], tps / positives, [1.0]))
     fpr = np.concatenate(([0.0], fps / negatives, [1.0]))
 
-    return fpr, tpr, float(np.trapz(tpr, fpr))
+    return fpr, tpr, float(np.trapezoid(tpr, fpr))
 
 
 def read_h5_indexed(path: str | Path, source_indices: np.ndarray, chunk_size: int) -> dict[str, np.ndarray]:

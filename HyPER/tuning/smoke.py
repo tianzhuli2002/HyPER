@@ -14,16 +14,16 @@ import optuna
 import torch
 from omegaconf import OmegaConf
 
-from HyPER.configuration import set_task_mode
 
 from .coefficients import loss_coefficients
-from .engine import load_configs, run_worker
+from .engine import load_config, run_worker
 from HyPER.train import setup_torch_runtime
 from .selection import _stage2_row, _stage3_row, choose_stage2, choose_stage3, select_stage
 from .subsets import prepare_subsets
 
 
 SCHEMA_VERSION = 1
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def file_hash(path: Path) -> str:
@@ -35,7 +35,7 @@ def file_hash(path: Path) -> str:
 
 
 def configured(args, output: Path):
-    cfg = load_configs(args.base_config, args.tuning_config)
+    cfg = load_config(args.config_name)
     cfg.dataset.root = str(Path(args.graph_root).resolve())
     cfg.dataset.source_h5_path = str(Path(args.source_h5).resolve())
     cfg.dataset.train_set = args.dataset_name
@@ -50,7 +50,6 @@ def configured(args, output: Path):
     cfg.trainer.precision = "32-true"
     cfg.trainer.limit_train_batches = args.limit_train_batches
     cfg.trainer.limit_val_batches = args.limit_val_batches
-    cfg.trainer.enable_progress_bar = False
     cfg.tuning.train_indices_file = str((output / "subsets/tuning_train_indices.npy").resolve())
     cfg.tuning.validation_indices_file = str((output / "subsets/tuning_validation_indices.npy").resolve())
     cfg.tuning.output_dir = str((output / "stage1").resolve())
@@ -71,8 +70,7 @@ def main():
     setup_torch_runtime()
     parser = argparse.ArgumentParser()
     parser.add_argument("--topology", required=True, choices=("ttbar1L", "ttH"))
-    parser.add_argument("--base-config", required=True)
-    parser.add_argument("--tuning-config", required=True)
+    parser.add_argument("--config-name", required=True)
     parser.add_argument("--graph-root", required=True)
     parser.add_argument("--canonical-graph-root", required=True)
     parser.add_argument("--dataset-name", required=True)
@@ -115,7 +113,7 @@ def main():
         stage23 = []
         previous = selected_stage1
         for stage, value in ((2, 0.20), (3, 0.05)):
-            stage_cfg = OmegaConf.merge(previous, OmegaConf.load(args.tuning_config))
+            stage_cfg = OmegaConf.merge(previous, OmegaConf.load(REPO_ROOT / "configs/tuning/common.yaml"))
             stage_cfg.dataset.root = cfg.dataset.root
             stage_cfg.dataset.source_h5_path = cfg.dataset.source_h5_path
             stage_cfg.dataset.train_set = cfg.dataset.train_set
@@ -130,7 +128,6 @@ def main():
             stage_cfg.trainer.precision = "32-true"
             stage_cfg.trainer.limit_train_batches = args.limit_train_batches
             stage_cfg.trainer.limit_val_batches = args.limit_val_batches
-            stage_cfg.trainer.enable_progress_bar = False
             stage_cfg.tuning.train_indices_file = cfg.tuning.train_indices_file
             stage_cfg.tuning.validation_indices_file = cfg.tuning.validation_indices_file
             stage_cfg.tuning.output_dir = str((output / f"stage{stage}").resolve())
@@ -159,7 +156,7 @@ def main():
                 winner = choose_stage2([row])
                 next_cfg = OmegaConf.create(OmegaConf.to_container(previous, resolve=True))
                 for key, weight in loss_coefficients(value, .05).items(): next_cfg.loss[key] = weight
-                set_task_mode(next_cfg, "joint")
+                next_cfg.task = "joint"
                 ancestry = dict(next_cfg.get("tuning_ancestry", {})); ancestry["stage2_alpha"] = value
                 next_cfg.tuning_ancestry = ancestry
                 previous = next_cfg

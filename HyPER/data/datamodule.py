@@ -74,7 +74,9 @@ class HyPERDataModule(LightningDataModule):
             raise ValueError("dataset.prefetch_factor must be positive.")
         self.graph_config = deepcopy(graph_config) if graph_config is not None else None
         self.split_config = deepcopy(split_config) if split_config is not None else {}
-        self.predict_split = self._normalise_split_name(predict_split)
+        if predict_split is not None and predict_split not in {"train", "val", "test"}:
+            raise ValueError("predicting.split must be null, train, val, or test.")
+        self.predict_split = predict_split
         self.source_indices_file = source_indices_file
         self.source_h5_path = source_h5_path
         self.require_two_event_classes = bool(require_two_event_classes)
@@ -99,9 +101,7 @@ class HyPERDataModule(LightningDataModule):
         self.edge_in_channels = len(parsed_inputs['input']['edge_features'])
         self.global_in_channels = len(feature_layout["global"]["resolved_features"])
         target_cfg = parsed_inputs.get('target', {})
-        self.target_encoding = str(target_cfg.get('encoding', 'typed')).strip().lower()
-        if self.target_encoding != 'typed':
-            raise ValueError("HyPER supports typed reconstruction targets only.")
+        self.target_encoding = "typed"
         edge_targets = target_cfg.get('edge', {}) or {}
         hyperedge_targets = target_cfg.get('hyperedge', {}) or {}
         self.edge_target_names = list(edge_targets.keys())
@@ -122,29 +122,6 @@ class HyPERDataModule(LightningDataModule):
         self.split_cache_path = None
         self.resolved_predict_split = None
         self.setup_timings = {}
-
-    @staticmethod
-    def _as_bool(value, default=False):
-        if value is None:
-            return bool(default)
-        if isinstance(value, bool):
-            return value
-        if isinstance(value, str):
-            return value.strip().lower() in {"1", "true", "yes", "y", "on"}
-        return bool(value)
-
-    @staticmethod
-    def _normalise_split_name(value):
-        if value is None:
-            return None
-        name = str(value).strip().lower()
-        if name in {"", "none", "null", "external"}:
-            return None
-        if name in {"validation", "valid"}:
-            return "val"
-        if name not in {"train", "val", "test"}:
-            raise ValueError("predict_split must be one of train, val, test, external, null.")
-        return name
 
     def _split_enabled(self) -> bool:
         # Persistent train/validation/test splits are the only supported path.
@@ -337,17 +314,15 @@ class HyPERDataModule(LightningDataModule):
             )
         else:
             split_result = build_or_load_train_val_test_split(
-            root=self.root,
-            name=self.train_set,
-            train_fraction=self.split_config.get("train_fraction", 0.8),
-            val_fraction=self.split_config.get("val_fraction", 0.1),
-            test_fraction=self.split_config.get("test_fraction", 0.1),
-            stratify=self._as_bool(self.split_config.get("stratify", True), default=True),
-            seed=int(self.split_config.get("seed", 42)),
-            cache_path=self.split_config.get("cache_path", None),
-            require_existing=self._as_bool(self.split_config.get("require_existing", False), default=False),
-            allow_unstratified=self._as_bool(self.split_config.get("allow_unstratified", False), default=False),
-            allow_zero_test=self._as_bool(self.split_config.get("allow_zero_test", False), default=False),
+                root=self.root,
+                name=self.train_set,
+                train_fraction=self.split_config.get("train_fraction", 0.8),
+                val_fraction=self.split_config.get("val_fraction", 0.1),
+                test_fraction=self.split_config.get("test_fraction", 0.1),
+                stratify=self.split_config.get("stratify", True),
+                seed=int(self.split_config.get("seed", 42)),
+                cache_path=self.split_config.get("cache_path", None),
+                require_existing=self.split_config.get("require_existing", False),
                 source_h5_path=self.source_h5_path,
             )
         self.split_metadata = split_result["metadata"]
@@ -538,7 +513,7 @@ class HyPERDataModule(LightningDataModule):
             console.print(table)
 
         except ImportError:
-            print(f"Dataset Status:")
+            print("Dataset Status:")
             print(f"  Training samples: {len(self.train_data) if self.train_data else 'N/A'}")
             print(f"  Validation samples: {len(self.val_data) if self.val_data else 'N/A'}")
             print(f"  Test samples: {len(self.test_data) if self.test_data else 'N/A'}")

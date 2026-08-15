@@ -6,25 +6,16 @@ from pathlib import Path
 
 from omegaconf import DictConfig, OmegaConf
 
-from HyPER.configuration import canonical_topology, task_spec, validate_runtime_config
+from HyPER.configuration import validate_runtime_config
 
 
-def compose_runtime_config(
-    topology: str,
-    task: str,
-    overrides: list[str] | tuple[str, ...] = (),
-) -> DictConfig:
-    """Compose the canonical Hydra config without changing the working directory."""
+def compose_runtime_config(config_name: str, overrides: list[str] | tuple[str, ...] = ()) -> DictConfig:
+    """Load one standalone production config without changing the working directory."""
     from hydra import compose, initialize_config_dir
 
-    topology = canonical_topology(topology)
-    task = task_spec(task).mode
     config_dir = Path(__file__).resolve().parents[1] / "configs"
     with initialize_config_dir(version_base=None, config_dir=str(config_dir)):
-        cfg = compose(
-            config_name="default",
-            overrides=[f"topology={topology}", f"task={task}", *list(overrides)],
-        )
+        cfg = compose(config_name=config_name, overrides=list(overrides))
     validate_runtime_config(cfg)
     return cfg
 

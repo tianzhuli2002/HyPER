@@ -125,22 +125,6 @@ def _is_compatible(metadata: dict[str, Any], key: dict[str, Any]) -> bool:
     return int(metadata.get("schema_version", -1)) == SCHEMA_VERSION
 
 
-def _random_partition(indices: np.ndarray, fractions: tuple[float, float, float], seed: int) -> dict[str, np.ndarray]:
-    rng = np.random.default_rng(int(seed))
-    shuffled = np.asarray(indices, dtype=np.int64).copy()
-    rng.shuffle(shuffled)
-    n_total = int(shuffled.size)
-    n_test = int(round(n_total * fractions[2]))
-    n_val = int(round(n_total * fractions[1]))
-    if n_test + n_val > n_total:
-        overflow = n_test + n_val - n_total
-        n_val = max(0, n_val - overflow)
-    test = shuffled[:n_test]
-    val = shuffled[n_test:n_test + n_val]
-    train = shuffled[n_test + n_val:]
-    return {"train": np.sort(train), "val": np.sort(val), "test": np.sort(test)}
-
-
 def _stratified_partition(labels: np.ndarray, fractions: tuple[float, float, float], seed: int) -> dict[str, np.ndarray]:
     labels = np.asarray(labels).reshape(-1)
     valid = labels >= 0
@@ -267,8 +251,6 @@ def build_or_load_train_val_test_split(
     seed: int = 42,
     cache_path: str | Path | None = None,
     require_existing: bool = False,
-    allow_unstratified: bool = False,
-    allow_zero_test: bool = False,
     source_h5_path: str | Path | None = None,
 ) -> dict[str, Any]:
     h5_path = (
@@ -287,8 +269,12 @@ def build_or_load_train_val_test_split(
         raise ValueError(f"dataset.split fractions must sum to 1.0, got {total_fraction}.")
     if train_fraction <= 0 or val_fraction <= 0:
         raise ValueError("dataset.split train_fraction and val_fraction must be non-zero for training.")
-    if test_fraction <= 0 and not allow_zero_test:
-        raise ValueError("dataset.split test_fraction can be zero only with allow_zero_test=true.")
+    if test_fraction <= 0:
+        raise ValueError("dataset.split test_fraction must be non-zero.")
+    if type(stratify) is not bool or not stratify:
+        raise ValueError("dataset.split.stratify must be the boolean true.")
+    if type(require_existing) is not bool:
+        raise TypeError("dataset.split.require_existing must be a boolean.")
 
     n_h5_events, labels, source_label_counts = _read_num_events_and_labels(h5_path)
     selected_indices = np.arange(n_h5_events, dtype=np.int64)
@@ -332,29 +318,11 @@ def build_or_load_train_val_test_split(
     elif require_existing:
         raise FileNotFoundError(f"Required split cache not found: {npz_path}")
 
-    use_stratified = bool(stratify)
-    fallback_reason = None
-    if use_stratified and len(np.unique(selected_labels)) < 2:
-        use_stratified = False
-        fallback_reason = "fewer than two label classes"
-    if use_stratified and np.any(selected_labels < 0):
-        if allow_unstratified:
-            use_stratified = False
-            fallback_reason = "invalid labels present"
-        else:
-            raise ValueError("Invalid labels found; set dataset.split.allow_unstratified=true to fall back.")
-    if not use_stratified and bool(stratify) and fallback_reason:
-        print(f"WARNING: Falling back to non-stratified split: {fallback_reason}")
-    if not use_stratified and selected_labels is not None and bool(stratify) and not fallback_reason and not allow_unstratified:
-        raise ValueError("Stratified split requested but could not be built.")
+    if set(np.unique(selected_labels).tolist()) != {0, 1}:
+        raise ValueError("Stratified production splitting requires both binary event classes 0 and 1.")
 
     fractions = (train_fraction, val_fraction, test_fraction)
-    if use_stratified:
-        relative = _stratified_partition(selected_labels, fractions=fractions, seed=seed)
-    else:
-        relative = _random_partition(
-            np.arange(n_events, dtype=np.int64), fractions=fractions, seed=seed
-        )
+    relative = _stratified_partition(selected_labels, fractions=fractions, seed=seed)
     indices = {
         name: np.sort(selected_indices[np.asarray(value, dtype=np.int64)])
         for name, value in relative.items()
@@ -369,8 +337,7 @@ def build_or_load_train_val_test_split(
             "source_label_counts": source_label_counts,
             "selected_source_events": "all_events",
             "label_counts": label_counts,
-            "effective_stratified": bool(use_stratified),
-            "fallback_reason": fallback_reason,
+            "effective_stratified": True,
             "split_counts": {name: int(len(value)) for name, value in indices.items()},
             "split_label_counts": {
                 name: _counts_for_indices(labels, value) for name, value in indices.items()

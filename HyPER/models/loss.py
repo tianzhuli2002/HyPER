@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor
-from torch_scatter import scatter
+from torch_geometric.utils import scatter
 
 
 def combine_reconstruction_activity(edge_active, hyperedge_active):
@@ -26,31 +26,6 @@ def reconstruction_active_from_typed_targets(edge_target: Tensor | None, hypered
             (target.argmax(dim=1) != target.size(1) - 1).any()
         )
     return bool(combine_reconstruction_activity(active(edge_target), active(hyperedge_target)))
-
-
-def resolve_class_weights(
-    class_names: Sequence[str], configured: Mapping[str, float] | None
-) -> Tensor:
-    """Resolve fixed semantic class weights in dataset class order."""
-    names = [str(name) for name in class_names]
-    if not names or names[-1] != "background" or len(set(names)) != len(names):
-        raise ValueError(
-            "Typed reconstruction class names must be unique and end with 'background'."
-        )
-    if configured is None:
-        configured = {name: 1.0 for name in names}
-    configured = dict(configured)
-    missing = [name for name in names if name not in configured]
-    unknown = [name for name in configured if name not in names]
-    if missing or unknown:
-        raise ValueError(
-            f"Invalid reconstruction class weights: missing={missing}, unknown={unknown}, "
-            f"expected={names}."
-        )
-    values = torch.tensor([float(configured[name]) for name in names], dtype=torch.float32)
-    if not torch.isfinite(values).all() or (values <= 0).any():
-        raise ValueError("Reconstruction class weights must all be finite and strictly positive.")
-    return values
 
 
 def validate_typed_targets(target: Tensor, num_classes: int) -> Tensor:
@@ -112,14 +87,12 @@ def typed_reconstruction_loss(
     target: Tensor | None,
     candidate_batch: Tensor,
     class_names: Sequence[str],
-    class_weights: Mapping[str, float] | Tensor | None,
     *,
     num_events: int,
     target_class: Tensor | None = None,
     active_event_mask: Tensor | None = None,
     validate_cached_targets: bool = True,
     validate_candidate_batch: bool = True,
-    validate_class_weights: bool = True,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Return component mean, active-event mask, and per-event typed CE.
 
@@ -161,23 +134,6 @@ def typed_reconstruction_loss(
     ):
         raise ValueError("Candidate batch contains an invalid event index.")
 
-    if isinstance(class_weights, Tensor):
-        if class_weights.numel() != num_classes:
-            raise ValueError("Fixed reconstruction weight tensor has the wrong length.")
-        if class_weights.device != logits.device or class_weights.dtype != torch.float32:
-            raise RuntimeError(
-                "Registered reconstruction class weights must already be float32 on the logits device."
-            )
-        weights = class_weights
-        if validate_class_weights and (
-            not torch.isfinite(weights).all() or (weights <= 0).any()
-        ):
-            raise ValueError("Reconstruction class weights must be finite and positive.")
-    else:
-        weights = resolve_class_weights(names, class_weights).to(
-            device=logits.device, dtype=torch.float32
-        )
-
     if classes.device != logits.device or classes.dtype != torch.long:
         raise RuntimeError(
             "Cached reconstruction target classes must already be int64 on the logits device."
@@ -212,8 +168,8 @@ def typed_reconstruction_loss(
     counts = counts.reshape(int(num_events), num_classes)
     present = counts > 0
     class_means = sums / counts.clamp_min(1.0)
-    present_weights = present.to(weights.dtype) * weights.unsqueeze(0)
-    per_event = (class_means * present_weights).sum(dim=1) / present_weights.sum(dim=1).clamp_min(1.0)
+    present = present.to(class_means.dtype)
+    per_event = (class_means * present).sum(dim=1) / present.sum(dim=1).clamp_min(1.0)
 
     if active.any():
         selected = per_event[active]
@@ -228,9 +184,8 @@ def typed_reconstruction_loss(
 def classification_losses(
     logits: Tensor,
     target: Tensor,
-    pos_weight: float | None = None,
-) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    """Return weighted BCE, unweighted BCE, signal count, and background count."""
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Return unweighted binary cross entropy and the two class counts."""
     if logits is None or target is None:
         raise ValueError("Classification requires logits and explicit event labels.")
     logits = logits.float().reshape(-1)
@@ -241,21 +196,12 @@ def classification_losses(
         raise ValueError("Classification labels must be finite and binary.")
     if not torch.isfinite(logits).all():
         raise FloatingPointError("Classification logits contain NaN or infinity.")
-    unweighted = F.binary_cross_entropy_with_logits(logits, target)
-    if pos_weight is None:
-        weighted = unweighted
-    else:
-        value = float(pos_weight)
-        if not torch.isfinite(torch.tensor(value)) or value <= 0:
-            raise ValueError("loss.classification_pos_weight must be finite and positive.")
-        weighted = F.binary_cross_entropy_with_logits(
-            logits, target, pos_weight=logits.new_tensor(value)
-        )
-    if not torch.isfinite(weighted):
+    loss = F.binary_cross_entropy_with_logits(logits, target)
+    if not torch.isfinite(loss):
         raise FloatingPointError("Classification loss contains NaN or infinity.")
     signal = (target == 1).sum()
     background = (target == 0).sum()
-    return weighted, unweighted, signal, background
+    return loss, signal, background
 
 
 def additive_total_loss(

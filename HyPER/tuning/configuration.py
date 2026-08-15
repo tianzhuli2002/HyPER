@@ -137,7 +137,6 @@ def configure_tuning_data_isolation(cfg, *, canonical_split_path, train_indices_
     validation_path = _required_file(validation_indices_path, "tuning validation indices")
     OmegaConf.update(cfg, "dataset.split.cache_path", str(split_path), merge=False, force_add=True)
     OmegaConf.update(cfg, "dataset.split.require_existing", True, merge=False, force_add=True)
-    OmegaConf.update(cfg, "dataset.split.predict_split", None, merge=False, force_add=True)
     OmegaConf.update(cfg, "predicting.split", None, merge=False, force_add=True)
     OmegaConf.update(cfg, "predicting.source_indices_file", None, merge=False, force_add=True)
     OmegaConf.update(cfg, "tuning.train_indices_file", str(train_path), merge=False, force_add=True)

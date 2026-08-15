@@ -9,39 +9,15 @@ import torch
 
 def resolve_checkpoint(
     selector: str | None,
-    model_directory: str | None,
     *,
     purpose: str = "Checkpoint",
 ) -> Path:
     if selector is None or not str(selector).strip():
-        raise ValueError(
-            f"{purpose} must be an explicit path or selector 'best'/'last'."
-        )
-    selector = str(selector).strip()
-    direct = Path(selector).expanduser()
-    if direct.is_file():
-        return direct.resolve()
-    if selector not in {"best", "last"}:
-        raise FileNotFoundError(
-            f"{purpose} must be an existing path or 'best'/'last', got {selector!r}."
-        )
-    if model_directory is None or not str(model_directory).strip():
-        raise ValueError(
-            f"Checkpoint selector {selector!r} requires a model directory."
-        )
-    directory = Path(str(model_directory)).expanduser() / "checkpoints"
-    if selector == "last":
-        candidate = directory / "last.ckpt"
-        if not candidate.is_file():
-            raise FileNotFoundError(candidate)
-        return candidate.resolve()
-    candidates = sorted(directory.glob("best-total*.ckpt"))
-    if len(candidates) != 1:
-        raise RuntimeError(
-            f"Selector 'best' requires exactly one best-total checkpoint in "
-            f"{directory}, found {len(candidates)}."
-        )
-    return candidates[0].resolve()
+        raise ValueError(f"{purpose} requires an explicit checkpoint path.")
+    path = Path(str(selector)).expanduser()
+    if not path.is_file():
+        raise FileNotFoundError(f"{purpose} is not a file: {path}")
+    return path.resolve()
 
 
 def checkpoint_metadata(path: str | Path) -> dict:

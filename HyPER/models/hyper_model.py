@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from typing import Optional
+from collections.abc import Sequence
 
 import torch
 from lightning import LightningModule
 from torch import Tensor
 from torch.nn import Linear, ModuleList
-from torch.optim import Adam, AdamW, lr_scheduler
+from torch.optim import AdamW, lr_scheduler
 from torch_geometric.utils import degree, unbatch
 from torchmetrics.functional.classification import binary_auroc
 
@@ -20,7 +19,6 @@ from .loss import (
     additive_total_loss,
     classification_losses,
     combine_reconstruction_activity,
-    resolve_class_weights,
     typed_reconstruction_loss,
 )
 
@@ -41,12 +39,8 @@ class HyPERModel(LightningModule):
         dropout: float = 0.01,
         num_message_passing_layers: int = 3,
         contraction_feats: int = 32,
-        hyperedge_order: int = 3,
-        optimizer: str = "Adam",
         lr: float = 1e-3,
         weight_decay: float = 0.0,
-        lr_scheduler_enabled: bool = True,
-        lr_scheduler_method: str = "reduce_on_plateau",
         lr_scheduler_monitor: str = "val_loss",
         lr_scheduler_mode: str = "min",
         lr_scheduler_factor: float = 0.8,
@@ -55,12 +49,9 @@ class HyPERModel(LightningModule):
         lr_scheduler_frequency: int = 1,
         classification_enabled: bool = True,
         reconstruction_enabled: bool = True,
-        edge_class_weights: Mapping[str, float] | None = None,
-        hyperedge_class_weights: Mapping[str, float] | None = None,
         edge_weight: float = 0.475,
         hyperedge_weight: float = 0.475,
         classification_weight: float = 0.05,
-        classification_pos_weight: float | None = None,
         log_metrics_to_logger: bool = True,
         validation_subset_path: str | None = None,
         validation_subset_hash: str | None = None,
@@ -69,8 +60,6 @@ class HyPERModel(LightningModule):
         validation_diagnostics_every_n_epochs: int = 1,
         validation_diagnostics_max_events: int | None = None,
         validate_candidate_event_assignment: bool = False,
-        optimizer_foreach: bool | None = None,
-        optimizer_fused: bool = False,
     ) -> None:
         super().__init__()
         self.save_hyperparameters()
@@ -108,16 +97,6 @@ class HyPERModel(LightningModule):
             raise ValueError("edge_out_channels must equal len(edge_class_names).")
         if int(hyperedge_out_channels) != len(self.hyperedge_class_names):
             raise ValueError("hyperedge_out_channels must equal len(hyperedge_class_names).")
-        self.register_buffer(
-            "edge_class_weight_tensor",
-            resolve_class_weights(self.edge_class_names, edge_class_weights),
-            persistent=True,
-        )
-        self.register_buffer(
-            "hyperedge_class_weight_tensor",
-            resolve_class_weights(self.hyperedge_class_names, hyperedge_class_weights),
-            persistent=True,
-        )
 
         layers = []
         for layer_index in range(int(num_message_passing_layers)):
@@ -152,12 +131,23 @@ class HyPERModel(LightningModule):
             if self.classification_enabled
             else None
         )
+
         self.ge_head = Linear(message_feats, edge_out_channels) if self.reconstruction_enabled else None
         self.he_head = Linear(contraction_feats, hyperedge_out_channels) if self.reconstruction_enabled else None
 
         self._val_logits: list[Tensor] | None = None
         self._val_targets: list[Tensor] | None = None
         self._val_reco: dict | None = None
+
+    def on_load_checkpoint(self, checkpoint: dict) -> None:
+        """Accept promoted checkpoints after removal of their unit-weight buffers."""
+        state = checkpoint.get("state_dict", {})
+        for name in ("edge_class_weight_tensor", "hyperedge_class_weight_tensor"):
+            value = state.pop(name, None)
+            if value is not None and not torch.equal(value, torch.ones_like(value)):
+                raise RuntimeError(
+                    f"Checkpoint contains unsupported non-unit reconstruction weights in {name}."
+                )
 
     @staticmethod
     def _empty_reco_accumulator() -> dict:
@@ -209,19 +199,6 @@ class HyPERModel(LightningModule):
             ),
         )
 
-    def freeze_for_probe(self, trainable_prefixes=("Classification.",)):
-        prefixes = tuple(str(prefix) for prefix in trainable_prefixes)
-        trainable, frozen = [], []
-        for name, parameter in self.named_parameters():
-            parameter.requires_grad = any(name.startswith(prefix) for prefix in prefixes)
-            (trainable if parameter.requires_grad else frozen).append(name)
-        if not trainable or not frozen:
-            raise RuntimeError(
-                f"Invalid frozen-probe parameter selection for prefixes {prefixes}: "
-                f"trainable={len(trainable)}, frozen={len(frozen)}."
-            )
-        return trainable, frozen
-
     def forward(
         self,
         x,
@@ -263,7 +240,6 @@ class HyPERModel(LightningModule):
             batch,
             hyperedge_index,
             hyperedge_batch,
-            self.hparams.hyperedge_order,
         )
         edge_batch = self._candidate_event_batch(batch, edge_index, "edge")
         event_representation = None
@@ -310,7 +286,7 @@ class HyPERModel(LightningModule):
         hyper_logits, hyper_batch, edge_logits, cls_logits = outputs
         num_events = int(batch.num_graphs)
         cls_target = self._class_targets(batch)
-        edge_loss = hyper_loss = cls_loss = cls_unweighted = None
+        edge_loss = hyper_loss = cls_loss = None
         edge_per_event = hyper_per_event = None
         edge_active = hyper_active = None
         signal_count = background_count = None
@@ -334,34 +310,29 @@ class HyPERModel(LightningModule):
                 None,
                 edge_batch,
                 self.edge_class_names,
-                self.edge_class_weight_tensor,
                 num_events=num_events,
                 target_class=batch.edge_attr_t_class,
                 active_event_mask=batch.edge_reco_active,
                 validate_cached_targets=False,
                 validate_candidate_batch=False,
-                validate_class_weights=False,
             )
             hyper_loss, hyper_active, hyper_per_event = typed_reconstruction_loss(
                 hyper_logits,
                 None,
                 hyper_batch,
                 self.hyperedge_class_names,
-                self.hyperedge_class_weight_tensor,
                 num_events=num_events,
                 target_class=batch.hyperedge_attr_t_class,
                 active_event_mask=batch.hyperedge_reco_active,
                 validate_cached_targets=False,
                 validate_candidate_batch=False,
-                validate_class_weights=False,
             )
         if self.classification_enabled:
             if cls_target is None:
                 raise RuntimeError("Classification is enabled but the batch has no explicit cls_t labels.")
-            cls_loss, cls_unweighted, signal_count, background_count = classification_losses(
+            cls_loss, signal_count, background_count = classification_losses(
                 cls_logits,
                 cls_target,
-                self.hparams.classification_pos_weight,
             )
         total = additive_total_loss(
             edge_loss=edge_loss,
@@ -376,7 +347,6 @@ class HyPERModel(LightningModule):
             "edge": edge_loss,
             "hyperedge": hyper_loss,
             "classification": cls_loss,
-            "classification_unweighted": cls_unweighted,
             "edge_active": edge_active,
             "hyperedge_active": hyper_active,
             "edge_per_event": edge_per_event,
@@ -405,7 +375,7 @@ class HyPERModel(LightningModule):
             sync_dist=self._sync_dist(),
             prog_bar=True,
         )
-        for name in ("edge", "hyperedge", "classification", "classification_unweighted"):
+        for name in ("edge", "hyperedge", "classification"):
             value = losses[name]
             if value is not None:
                 self.log(f"loss/{stage}_{name}", value, prog_bar=False, **epoch_common)
@@ -523,7 +493,7 @@ class HyPERModel(LightningModule):
         self._val_loss_accumulator = {
             "edge_sum": None, "edge_count": 0,
             "hyperedge_sum": None, "hyperedge_count": 0,
-            "classification_sum": None, "classification_unweighted_sum": None,
+            "classification_sum": None,
             "classification_count": 0,
         }
 
@@ -569,10 +539,8 @@ class HyPERModel(LightningModule):
             accumulator["hyperedge_count"] += int(active.sum())
         if losses["classification"] is not None:
             count = num_events
-            weighted = losses["classification"].detach() * count
-            raw = losses["classification_unweighted"].detach() * count
-            accumulator["classification_sum"] = weighted if accumulator["classification_sum"] is None else accumulator["classification_sum"] + weighted
-            accumulator["classification_unweighted_sum"] = raw if accumulator["classification_unweighted_sum"] is None else accumulator["classification_unweighted_sum"] + raw
+            value = losses["classification"].detach() * count
+            accumulator["classification_sum"] = value if accumulator["classification_sum"] is None else accumulator["classification_sum"] + value
             accumulator["classification_count"] += count
 
         cls_target = self._class_targets(batch)
@@ -649,8 +617,8 @@ class HyPERModel(LightningModule):
             if losses["hyperedge"] is not None:
                 reconstruction = reconstruction + self.hparams.hyperedge_weight * losses["hyperedge"]
             self.log("test_reconstruction_loss", reconstruction, **common)
-        if losses["classification_unweighted"] is not None:
-            self.log("test_classification_loss", losses["classification_unweighted"], **common)
+        if losses["classification"] is not None:
+            self.log("test_classification_loss", losses["classification"], **common)
         return losses["total"]
 
     @staticmethod
@@ -671,7 +639,6 @@ class HyPERModel(LightningModule):
                 "edge_sum",
                 "hyperedge_sum",
                 "classification_sum",
-                "classification_unweighted_sum",
             ):
                 value = accumulator[sum_name]
                 value = reference.clone() if value is None else value.clone()
@@ -698,20 +665,18 @@ class HyPERModel(LightningModule):
                 if accumulator["edge_count"] else reference)
         hyperedge = (accumulator["hyperedge_sum"] / accumulator["hyperedge_count"]
                      if accumulator["hyperedge_count"] else reference)
-        classification = (accumulator["classification_sum"] / accumulator["classification_count"]
-                          if accumulator["classification_count"] else reference)
-        classification_raw = (
-            accumulator["classification_unweighted_sum"] / accumulator["classification_count"]
+        classification = (
+            accumulator["classification_sum"] / accumulator["classification_count"]
             if accumulator["classification_count"] else reference
         )
         reconstruction = self.hparams.edge_weight * edge + self.hparams.hyperedge_weight * hyperedge
-        total = reconstruction + self.hparams.classification_weight * classification_raw
+        total = reconstruction + self.hparams.classification_weight * classification
         stable = {"val_loss": total}
         if self.reconstruction_enabled:
             stable.update({"val_edge_loss": edge, "val_hyperedge_loss": hyperedge,
                            "val_reconstruction_loss": reconstruction})
         if self.classification_enabled:
-            stable["val_classification_loss"] = classification_raw
+            stable["val_classification_loss"] = classification
         for name, value in stable.items():
             self.log(name, value, on_step=False, on_epoch=True, prog_bar=name == "val_loss",
                      logger=self.log_metrics_to_logger, sync_dist=False)
@@ -848,29 +813,11 @@ class HyPERModel(LightningModule):
 
     def configure_optimizers(self):
         parameters = [parameter for parameter in self.parameters() if parameter.requires_grad]
-        name = str(self.hparams.optimizer).lower()
-        optimiser_kwargs = {
-            "lr": self.hparams.lr,
-            "weight_decay": self.hparams.weight_decay,
-        }
-        foreach = self.hparams.optimizer_foreach
-        fused = bool(self.hparams.optimizer_fused)
-        if foreach is not None:
-            optimiser_kwargs["foreach"] = bool(foreach)
-        if fused:
-            if foreach:
-                raise ValueError("optimizer.fused and optimizer.foreach=true cannot be enabled together.")
-            optimiser_kwargs["fused"] = True
-        if name == "adam":
-            optimizer = Adam(parameters, **optimiser_kwargs)
-        elif name == "adamw":
-            optimizer = AdamW(parameters, **optimiser_kwargs)
-        else:
-            raise ValueError("Supported optimizers are: adam, adamw.")
-        if not self.hparams.lr_scheduler_enabled:
-            return optimizer
-        if str(self.hparams.lr_scheduler_method).lower() not in {"reduce_on_plateau", "reducelronplateau"}:
-            raise ValueError("Supported lr_scheduler methods are: reduce_on_plateau.")
+        optimizer = AdamW(
+            parameters,
+            lr=self.hparams.lr,
+            weight_decay=self.hparams.weight_decay,
+        )
         scheduler = lr_scheduler.ReduceLROnPlateau(
             optimizer,
             mode=self.hparams.lr_scheduler_mode,

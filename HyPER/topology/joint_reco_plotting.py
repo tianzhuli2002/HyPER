@@ -303,7 +303,7 @@ def _binary_roc(labels: np.ndarray, scores: np.ndarray) -> tuple[np.ndarray, np.
     fpr = np.concatenate(
         ([0.0], np.cumsum(ordered_labels == 0) / n_background, [1.0])
     )
-    return fpr, tpr, float(np.trapz(tpr, fpr))
+    return fpr, tpr, float(np.trapezoid(tpr, fpr))
 
 
 def plot_joint_sb(

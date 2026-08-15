@@ -12,7 +12,7 @@ import numpy as np
 import torch
 from omegaconf import OmegaConf
 
-from HyPER.configuration import configured_topology, task_spec
+from HyPER.configuration import configured_task, configured_topology
 from HyPER.data import HyPERDataModule
 from HyPER.models import HyPERModel
 from HyPER.topology.reconstruction_score import required_truth_role_ids
@@ -98,7 +98,7 @@ def load_analysis_config(path: str):
     if missing:
         raise ValueError(f"Analysis config {config_path} is missing sections {missing}.")
     configured_topology(cfg)
-    task_spec(cfg)
+    configured_task(cfg)
     return cfg
 
 
@@ -120,7 +120,6 @@ def build_analysis_datamodule(
     graph_config = OmegaConf.to_container(
         OmegaConf.create({"input": cfg.input, "target": cfg.target}), resolve=True
     )
-    graph_config.setdefault("target", {})["encoding"] = "typed"
     split_config = OmegaConf.to_container(cfg.dataset.split, resolve=True)
     split_config.update({"cache_path": str(split_path), "require_existing": True})
     module = HyPERDataModule(

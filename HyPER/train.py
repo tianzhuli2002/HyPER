@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import resource
 import time
 from pathlib import Path
@@ -17,18 +16,14 @@ from lightning.pytorch.callbacks import (
     EarlyStopping,
     LearningRateMonitor,
     ModelCheckpoint,
-    TQDMProgressBar,
 )
 from lightning.pytorch.loggers import TensorBoardLogger
 from omegaconf import DictConfig, OmegaConf
 from packaging import version
 
-from HyPER.checkpoints import resolve_checkpoint
-from HyPER.configuration import validate_runtime_config
+from HyPER.configuration import config_name, task_flags, validate_runtime_config
 from HyPER.data import HyPERDataModule
-from HyPER.models import HyPERModel
 from HyPER.factories import build_model, graph_config, plain
-from HyPER.utils.timing import TrainingTimingCallback
 from HyPER.utils.epoch_summary import PersistentEpochSummary
 
 
@@ -44,28 +39,6 @@ def _file_sha256(path: str | None) -> str | None:
             digest.update(chunk)
     return digest.hexdigest()
 
-
-
-def _load_probe_backbone(model: HyPERModel, checkpoint_path: str, skip_prefixes=("Classification.",)):
-    checkpoint = torch.load(checkpoint_path, map_location="cpu")
-    source_state = checkpoint.get("state_dict", checkpoint)
-    target_state = model.state_dict()
-    loadable = {
-        name: tensor
-        for name, tensor in source_state.items()
-        if not any(name.startswith(prefix) for prefix in skip_prefixes)
-        and name in target_state
-        and tuple(tensor.shape) == tuple(target_state[name].shape)
-    }
-    if not loadable:
-        raise RuntimeError(f"No compatible frozen-probe backbone tensors found in {checkpoint_path}.")
-    result = model.load_state_dict(loadable, strict=False)
-    return {
-        "checkpoint_path": checkpoint_path,
-        "loaded_tensor_count": len(loadable),
-        "missing_keys": list(result.missing_keys),
-        "unexpected_keys": list(result.unexpected_keys),
-    }
 
 
 def _checkpoint_callbacks(monitor: str = "val_loss", mode: str = "min"):
@@ -87,8 +60,7 @@ def run_training(cfg: DictConfig, extra_callbacks=None, logger_name="", return_m
     seed = int(cfg.general.seed)
     pl.seed_everything(seed, workers=True)
     topology, task = validate_runtime_config(cfg)
-    classification_enabled = task.classification_enabled
-    reconstruction_enabled = task.reconstruction_enabled
+    classification_enabled, reconstruction_enabled = task_flags(task)
     tuning_cfg = cfg.get("tuning", {})
     tuning_enabled = bool(tuning_cfg.get("train_indices_file")) and bool(
         tuning_cfg.get("validation_indices_file")
@@ -157,35 +129,18 @@ def run_training(cfg: DictConfig, extra_callbacks=None, logger_name="", return_m
         ),
     )
 
-    probe_manifest = None
-    if task.probe_enabled:
-        if not classification_enabled or reconstruction_enabled:
-            raise ValueError("Frozen probe requires classification enabled and reconstruction disabled.")
-        checkpoint = resolve_checkpoint(
-            cfg.probe.get("pretrained_checkpoint"),
-            cfg.probe.get("pretrained_model_directory"),
-            purpose="Frozen-probe checkpoint",
-        )
-        prefixes = tuple(str(value) for value in cfg.probe.trainable_parameter_prefixes)
-        load_info = _load_probe_backbone(model, checkpoint, skip_prefixes=prefixes)
-        trainable, frozen = model.freeze_for_probe(prefixes)
-        probe_manifest = {
-            "probe_enabled": True,
-            "pretrained": load_info,
-            "trainable_parameters": trainable,
-            "frozen_parameter_tensor_count": len(frozen),
-        }
-
     callbacks = [] if exploratory_tuning else _checkpoint_callbacks(
         str(tuning_cfg.get("monitor", "val_loss")) if tuning_enabled else "val_loss",
         str(tuning_cfg.get("direction", "min")) if tuning_enabled else "min",
     )
     loss_checkpoint = None if exploratory_tuning else callbacks[0]
     if bool(cfg.early_stopping.enabled):
+        monitor = str(tuning_cfg.get("monitor", "val_loss"))
+        mode = str(tuning_cfg.get("direction", "min"))
         callbacks.append(
             EarlyStopping(
-                monitor=str(cfg.early_stopping.monitor),
-                mode=str(cfg.early_stopping.mode),
+                monitor=monitor,
+                mode=mode,
                 patience=int(cfg.early_stopping.patience),
                 min_delta=float(cfg.early_stopping.get("min_delta", 0.0)),
                 strict=True,
@@ -195,17 +150,6 @@ def run_training(cfg: DictConfig, extra_callbacks=None, logger_name="", return_m
     if not exploratory_tuning:
         callbacks.append(LearningRateMonitor())
     callbacks.append(PersistentEpochSummary())
-    progress_bar_enabled = bool(cfg.trainer.enable_progress_bar) and os.isatty(1) and os.isatty(2)
-    if progress_bar_enabled:
-        callbacks.append(TQDMProgressBar())
-    if bool(cfg.profiling.enabled):
-        callbacks.append(
-            TrainingTimingCallback(
-                log_every_n_steps=int(cfg.profiling.log_every_n_steps),
-                cuda_synchronize=bool(cfg.profiling.cuda_synchronize),
-                output_json=cfg.profiling.output_json,
-            )
-        )
     if extra_callbacks:
         callbacks.extend(extra_callbacks)
 
@@ -218,17 +162,14 @@ def run_training(cfg: DictConfig, extra_callbacks=None, logger_name="", return_m
         "logger": False if exploratory_tuning else TensorBoardLogger(save_dir=str(cfg.paths.savedir), name=logger_name),
         "enable_checkpointing": not exploratory_tuning,
         "log_every_n_steps": int(cfg.trainer.log_every_n_steps),
-        "num_sanity_val_steps": int(cfg.trainer.num_sanity_val_steps),
+        "num_sanity_val_steps": 0,
         "check_val_every_n_epoch": int(cfg.trainer.check_val_every_n_epoch),
-        "enable_progress_bar": progress_bar_enabled,
+        "enable_progress_bar": False,
         "gradient_clip_val": float(cfg.trainer.gradient_clip_val),
         "limit_val_batches": cfg.trainer.limit_val_batches,
-        "limit_test_batches": cfg.trainer.get("limit_test_batches", 1.0),
     }
     if cfg.trainer.limit_train_batches is not None:
         trainer_kwargs["limit_train_batches"] = cfg.trainer.limit_train_batches
-    if cfg.trainer.val_check_interval is not None:
-        trainer_kwargs["val_check_interval"] = cfg.trainer.val_check_interval
     if cfg.trainer.get("max_steps") is not None:
         trainer_kwargs["max_steps"] = int(cfg.trainer.max_steps)
     trainer = pl.Trainer(**trainer_kwargs)
@@ -261,13 +202,11 @@ def run_training(cfg: DictConfig, extra_callbacks=None, logger_name="", return_m
                 f"{loss_checkpoint.monitor!r}; refusing to continue."
             )
     test_metrics = []
-    if not tuning_enabled and bool(cfg.trainer.get("run_test_after_fit", True)):
-        test_metrics = trainer.test(datamodule=datamodule, ckpt_path=best_path)
 
     checkpoint_data = torch.load(best_path, map_location="cpu") if best_path else {}
     best_score = None if loss_checkpoint is None else loss_checkpoint.best_model_score
     manifest = {
-        "config_name": cfg.get("config_name"),
+        "config_name": config_name(cfg),
         "effective_config": OmegaConf.to_container(cfg, resolve=True),
         "log_dir": None if trainer.logger is None else str(Path(trainer.logger.log_dir).resolve()),
         "best_loss_checkpoint": best_path,
@@ -279,12 +218,14 @@ def run_training(cfg: DictConfig, extra_callbacks=None, logger_name="", return_m
         "split_cache_path": datamodule.split_cache_path,
         "split_metadata": datamodule.split_metadata,
         "loss_weights": {
-            "edge_weight": float(cfg.loss.edge_weight),
-            "hyperedge_weight": float(cfg.loss.hyperedge_weight),
-            "classification_weight": float(cfg.loss.classification_weight),
+            "edge_weight": float(cfg.get("loss", {}).get("edge_weight", 0.0)),
+            "hyperedge_weight": float(cfg.get("loss", {}).get("hyperedge_weight", 0.0)),
+            "classification_weight": float(
+                cfg.get("loss", {}).get("classification_weight", 1.0 if classification_enabled else 0.0)
+            ),
         },
         "topology": topology,
-        "task": task.mode,
+        "task": task,
         "classification_enabled": classification_enabled,
         "reconstruction_enabled": reconstruction_enabled,
         "performance": {
@@ -307,8 +248,6 @@ def run_training(cfg: DictConfig, extra_callbacks=None, logger_name="", return_m
             "validate_candidate_event_assignment": bool(
                 performance_cfg.get("validate_candidate_event_assignment", False)
             ),
-            "optimizer_foreach": cfg.optimizer.get("foreach"),
-            "optimizer_fused": bool(cfg.optimizer.get("fused", False)),
         },
         "test_metrics": test_metrics,
         "validation_metrics": validation_metrics,
@@ -339,10 +278,6 @@ def run_training(cfg: DictConfig, extra_callbacks=None, logger_name="", return_m
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(f"Wrote training manifest: {manifest_path.resolve()}")
 
-    if probe_manifest is not None and trainer.logger is not None:
-        path = Path(trainer.logger.log_dir) / "frozen_probe_manifest.json"
-        path.write_text(json.dumps(probe_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-
     if not return_metrics:
         return None
     metrics = {
@@ -355,7 +290,7 @@ def run_training(cfg: DictConfig, extra_callbacks=None, logger_name="", return_m
     return metrics
 
 
-@hydra.main(version_base=None, config_path="../configs", config_name="default")
+@hydra.main(version_base=None, config_path="../configs", config_name="ttbar1L_reconstruction")
 def Train(cfg: DictConfig) -> None:
     run_training(cfg, return_metrics=False)
 

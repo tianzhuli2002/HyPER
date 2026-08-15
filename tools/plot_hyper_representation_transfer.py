@@ -16,7 +16,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
-from matplotlib.patches import Patch
+from matplotlib.patches import Patch, Rectangle
 from scipy.stats import pearsonr, spearmanr
 from sklearn.metrics import roc_auc_score, roc_curve
 
@@ -99,7 +99,7 @@ def parse_args() -> argparse.Namespace:
         "--plot-set",
         choices=("essential", "full"),
         default="essential",
-        help="Write four principal figures, or the complete diagnostic suite.",
+        help="Write the principal figures, or the complete diagnostic suite.",
     )
     return parser.parse_args()
 
@@ -119,29 +119,69 @@ def subset_masks(labels: np.ndarray, fm: np.ndarray) -> dict[str, np.ndarray]:
     }
 
 
-def category_histograms(ax, scores: np.ndarray, labels: np.ndarray, fm: np.ndarray, xlabel: str, title: str) -> None:
+
+def category_histograms(
+    ax,
+    scores: np.ndarray,
+    labels: np.ndarray,
+    fm: np.ndarray,
+    xlabel: str,
+    title: str,
+    *,
+    auc_fm: float,
+    auc_nonfm: float,
+) -> None:
     bins = np.linspace(0.0, 1.0, 41)
     categories = (
-        (labels == 0, "Background", BACKGROUND_COLOUR),
-        ((labels == 1) & fm, "Fully matched signal", FM_COLOUR),
-        ((labels == 1) & ~fm, "Not fully matched signal", NONFM_COLOUR),
+        (labels == 0, "Background", BACKGROUND_COLOUR, None),
+        ((labels == 1) & fm, "FM signal", FM_COLOUR, auc_fm),
+        ((labels == 1) & ~fm, "non-FM signal", NONFM_COLOUR, auc_nonfm),
     )
-    for mask, label, colour in categories:
+
+    for mask, label, colour, auc in categories:
+        count = int(mask.sum())
+
+        legend_label = f"{label} ($N={count:,}$"
+        if auc is not None:
+            legend_label += f", AUC={auc:.3f}"
+        legend_label += ")"
+
+        # Restrained filled density for visual separation.
+        ax.hist(
+            scores[mask],
+            bins=bins,
+            density=True,
+            histtype="stepfilled",
+            color=colour,
+            alpha=0.16,
+            linewidth=0,
+        )
+
+        # Crisp outline retained above the fill.
         ax.hist(
             scores[mask],
             bins=bins,
             density=True,
             histtype="step",
-            edgecolor=colour,
-            linewidth=2.2,
-            label=f"{label} ($N={int(mask.sum()):,}$)",
+            color=colour,
+            linewidth=2.0,
+            label=legend_label,
         )
+
     ax.set_xlim(0.0, 1.0)
     ax.set_xlabel(xlabel)
     ax.set_ylabel("Probability density")
-    decorate_axis(ax, title=title)
-    ax.legend(loc="best")
+    ax.margins(y=0.04)
 
+    decorate_axis(ax, title=title)
+
+    # Central upper region is much less occupied than either score endpoint.
+    ax.legend(
+        loc="upper center",
+        bbox_to_anchor=(0.5, 0.99),
+        fontsize=8.4,
+        frameon=False,
+    )
 
 def add_roc(ax, labels, scores, label, colour, linestyle="-") -> tuple[np.ndarray, np.ndarray, float]:
     fpr, tpr, _ = roc_curve(labels, scores)
@@ -150,78 +190,218 @@ def add_roc(ax, labels, scores, label, colour, linestyle="-") -> tuple[np.ndarra
     return fpr, tpr, auc
 
 
-def plot_zero_shot(scores, labels, fm, output: Path, title: str, full_suite: bool = False) -> None:
-    fig, axes = plt.subplots(1, 2, figsize=(13.5, 5.3), sharey=True)
+
+def plot_zero_shot(
+    scores,
+    labels,
+    fm,
+    output: Path,
+    title: str,
+    full_suite: bool = False,
+) -> None:
     panels = (
-        (axes[0], "reconstruction_zero_shot_score", "Reconstruction-only"),
-        (axes[1], "joint_reconstruction_zero_shot_score", "Joint model"),
+        ("reconstruction_zero_shot_score", "Reconstruction-only"),
+        ("joint_reconstruction_zero_shot_score", "Joint model"),
     )
-    for ax, field, panel_title in panels:
+
+    # ------------------------------------------------------------------
+    # Score distributions
+    # ------------------------------------------------------------------
+    fig, axes = plt.subplots(
+        1,
+        2,
+        figsize=(13.4, 5.4),
+        sharey=True,
+    )
+
+    for ax, (field, panel_title) in zip(axes, panels):
         values = scores[field]
-        category_histograms(ax, values, labels, fm, r"$S_{\mathrm{reco}}$", panel_title)
+
         fm_mask = (labels == 0) | ((labels == 1) & fm)
         nonfm_mask = (labels == 0) | ((labels == 1) & ~fm)
-        auc_all = roc_auc_score(labels, values)
-        auc_fm = roc_auc_score(labels[fm_mask], values[fm_mask])
-        auc_nonfm = roc_auc_score(labels[nonfm_mask], values[nonfm_mask])
-        ax.text(
-            0.97,
-            0.08,
-            "AUC\n"
-            f"All signal  {auc_all:.3f}\n"
-            f"Fully matched  {auc_fm:.3f}\n"
-            f"Not fully matched  {auc_nonfm:.3f}",
-            transform=ax.transAxes,
-            ha="right",
-            va="bottom",
-            fontsize=9.2,
-            bbox={"facecolor": "white", "alpha": 0.82, "edgecolor": "none"},
+
+        auc_all = float(roc_auc_score(labels, values))
+        auc_fm = float(
+            roc_auc_score(
+                labels[fm_mask],
+                values[fm_mask],
+            )
         )
-    fig.suptitle(f"{title}: reconstruction confidence", y=1.02)
-    fig.tight_layout()
-    save_figure(fig, output, "zero_shot_score_distributions")
+        auc_nonfm = float(
+            roc_auc_score(
+                labels[nonfm_mask],
+                values[nonfm_mask],
+            )
+        )
 
-    if not full_suite:
-        return
+        category_histograms(
+            ax,
+            values,
+            labels,
+            fm,
+            r"$S_{\mathrm{reco}}$",
+            f"{panel_title}\nInclusive AUC = {auc_all:.3f}",
+            auc_fm=auc_fm,
+            auc_nonfm=auc_nonfm,
+        )
 
-    fig, axes = plt.subplots(1, 2, figsize=(13.5, 5.8), sharex=True, sharey=True)
-    for ax, field, panel_title in panels:
+    fig.suptitle(
+        f"{title}: zero-shot reconstruction score",
+        y=0.995,
+    )
+    fig.tight_layout(rect=(0, 0, 1, 0.94))
+
+    save_figure(
+        fig,
+        output,
+        "zero_shot_score_distributions",
+    )
+
+    # ------------------------------------------------------------------
+    # ROC curves
+    #
+    # This is now part of the essential plot set rather than being hidden
+    # behind --plot-set full.
+    # ------------------------------------------------------------------
+    fig, axes = plt.subplots(
+        1,
+        2,
+        figsize=(12.8, 5.5),
+        sharex=True,
+        sharey=True,
+    )
+
+    for ax, (field, panel_title) in zip(axes, panels):
         values = scores[field]
-        add_roc(ax, labels, values, "All signal", SIGNAL_COLOUR)
+
         fm_mask = (labels == 0) | ((labels == 1) & fm)
         nonfm_mask = (labels == 0) | ((labels == 1) & ~fm)
-        add_roc(ax, labels[fm_mask], values[fm_mask], "Fully matched signal", FM_COLOUR)
-        add_roc(ax, labels[nonfm_mask], values[nonfm_mask], "Not fully matched signal", NONFM_COLOUR)
-        ax.plot([0, 1], [0, 1], linestyle="--", color=REFERENCE_COLOUR, linewidth=1.2)
+
+        add_roc(
+            ax,
+            labels,
+            values,
+            "All signal",
+            SIGNAL_COLOUR,
+        )
+        add_roc(
+            ax,
+            labels[fm_mask],
+            values[fm_mask],
+            "FM signal",
+            FM_COLOUR,
+        )
+        add_roc(
+            ax,
+            labels[nonfm_mask],
+            values[nonfm_mask],
+            "non-FM signal",
+            NONFM_COLOUR,
+        )
+
+        ax.plot(
+            [0, 1],
+            [0, 1],
+            linestyle="--",
+            color=REFERENCE_COLOUR,
+            linewidth=1.2,
+        )
+
         ax.set_xlim(0, 1)
         ax.set_ylim(0, 1)
         ax.set_xlabel("Background efficiency")
         ax.set_ylabel("Signal efficiency")
-        decorate_axis(ax, title=panel_title)
-        ax.legend(loc="lower right", fontsize=9)
-    fig.suptitle(f"{title}: zero-shot ROC", y=1.02)
-    fig.tight_layout()
-    save_figure(fig, output, "zero_shot_roc")
 
+        decorate_axis(
+            ax,
+            title=panel_title,
+        )
+
+        ax.legend(
+            loc="lower right",
+            fontsize=8.7,
+            frameon=False,
+        )
+
+    fig.suptitle(
+        f"{title}: zero-shot ROC",
+        y=0.995,
+    )
+    fig.tight_layout(rect=(0, 0, 1, 0.94))
+
+    save_figure(
+        fig,
+        output,
+        "zero_shot_roc",
+    )
+
+    if not full_suite:
+        return
+
+    # ------------------------------------------------------------------
+    # Background rejection diagnostic retained for the full suite.
+    # ------------------------------------------------------------------
     fig, ax = plt.subplots(figsize=(7.6, 5.8))
+
     for field, label, colour in (
-        ("reconstruction_zero_shot_score", "Reconstruction-only", ZERO_SHOT_COLOUR),
-        ("joint_reconstruction_zero_shot_score", "Joint model", JOINT_COLOUR),
+        (
+            "reconstruction_zero_shot_score",
+            "Reconstruction-only",
+            ZERO_SHOT_COLOUR,
+        ),
+        (
+            "joint_reconstruction_zero_shot_score",
+            "Joint model",
+            JOINT_COLOUR,
+        ),
     ):
-        fpr, tpr, _ = roc_curve(labels, scores[field])
-        background_events = max(int(np.sum(labels == 0)), 1)
-        valid = (fpr * background_events >= 10) & (tpr >= 0.2) & (tpr <= 0.9)
-        rejection = 1.0 / np.maximum(fpr[valid], 1.0 / background_events)
-        ax.plot(tpr[valid], rejection, linewidth=2.0, color=colour, label=label)
+        fpr, tpr, _ = roc_curve(
+            labels,
+            scores[field],
+        )
+
+        background_events = max(
+            int(np.sum(labels == 0)),
+            1,
+        )
+
+        valid = (
+            (fpr * background_events >= 10)
+            & (tpr >= 0.2)
+            & (tpr <= 0.9)
+        )
+
+        rejection = 1.0 / np.maximum(
+            fpr[valid],
+            1.0 / background_events,
+        )
+
+        ax.plot(
+            tpr[valid],
+            rejection,
+            linewidth=2.0,
+            color=colour,
+            label=label,
+        )
+
     ax.set_xlim(0.2, 0.9)
     ax.set_yscale("log")
     ax.set_xlabel("Signal efficiency")
     ax.set_ylabel("Background rejection")
-    decorate_axis(ax, title=f"{title}: zero-shot background rejection")
-    ax.legend()
-    fig.tight_layout()
-    save_figure(fig, output, "zero_shot_background_rejection")
 
+    decorate_axis(
+        ax,
+        title=f"{title}: zero-shot background rejection",
+    )
+
+    ax.legend(frameon=False)
+    fig.tight_layout()
+
+    save_figure(
+        fig,
+        output,
+        "zero_shot_background_rejection",
+    )
 
 def plot_transfer_rocs(scores, labels, output: Path, title: str) -> None:
     fig, ax = plt.subplots(figsize=(7.8, 6.2))
@@ -309,52 +489,125 @@ def read_csv(path: Path) -> list[dict[str, str]]:
         return list(csv.DictReader(handle))
 
 
-def plot_native_multitask_effect(metrics_dir: Path, output: Path, title: str) -> None:
-    difference_rows = read_csv(metrics_dir / "bootstrap_differences.csv")
-    summary_rows = read_csv(metrics_dir / "bootstrap_summary.csv")
+
+def plot_native_multitask_effect(
+    metrics_dir: Path,
+    output: Path,
+    title: str,
+) -> None:
+    difference_rows = read_csv(
+        metrics_dir / "bootstrap_differences.csv"
+    )
+    summary_rows = read_csv(
+        metrics_dir / "bootstrap_summary.csv"
+    )
+
     subset_order = (
         "inclusive_all_signal",
         "fully_matched_signal_vs_background",
         "non_fully_matched_signal_vs_background",
     )
+
     subset_labels = {
         "inclusive_all_signal": "All signal",
-        "fully_matched_signal_vs_background": "Fully matched signal",
-        "non_fully_matched_signal_vs_background": "Not fully matched signal",
+        "fully_matched_signal_vs_background": "FM signal",
+        "non_fully_matched_signal_vs_background": "non-FM signal",
     }
+
     lookup = {
         row["subset"]: row
         for row in difference_rows
-        if row["difference"] == "native_joint_minus_native_classification"
+        if row["difference"]
+        == "native_joint_minus_native_classification"
     }
-    rejection = {
-        (row["subset"], row["method"]): float(row["point_estimate"])
-        for row in summary_rows
-        if row["metric"] == "background_rejection_at_signal_efficiency_0.5"
-        and row["method"] in {"native_joint_score", "native_classification_only_score"}
-    }
-    y = np.arange(len(subset_order))[::-1]
-    values = np.asarray([float(lookup[name]["point_estimate"]) for name in subset_order])
-    low68 = np.asarray([float(lookup[name]["interval_68_low"]) for name in subset_order])
-    high68 = np.asarray([float(lookup[name]["interval_68_high"]) for name in subset_order])
-    low95 = np.asarray([float(lookup[name]["interval_95_low"]) for name in subset_order])
-    high95 = np.asarray([float(lookup[name]["interval_95_high"]) for name in subset_order])
 
-    fig, ax = plt.subplots(figsize=(9.0, 4.7))
+    rejection = {
+        (row["subset"], row["method"]): float(
+            row["point_estimate"]
+        )
+        for row in summary_rows
+        if (
+            row["metric"]
+            == "background_rejection_at_signal_efficiency_0.5"
+            and row["method"]
+            in {
+                "native_joint_score",
+                "native_classification_only_score",
+            }
+        )
+    }
+
+    y = np.arange(len(subset_order))[::-1]
+
+    values = np.asarray(
+        [
+            float(lookup[name]["point_estimate"])
+            for name in subset_order
+        ]
+    )
+    low68 = np.asarray(
+        [
+            float(lookup[name]["interval_68_low"])
+            for name in subset_order
+        ]
+    )
+    high68 = np.asarray(
+        [
+            float(lookup[name]["interval_68_high"])
+            for name in subset_order
+        ]
+    )
+    low95 = np.asarray(
+        [
+            float(lookup[name]["interval_95_low"])
+            for name in subset_order
+        ]
+    )
+    high95 = np.asarray(
+        [
+            float(lookup[name]["interval_95_high"])
+            for name in subset_order
+        ]
+    )
+
+    data_low = float(low95.min())
+    data_high = float(high95.max())
+    width = max(
+        data_high - data_low,
+        1.0e-4,
+    )
+
+    annotation_x = data_high + 0.10 * width
+    x_left = data_low - 0.12 * width
+    x_right = data_high + 0.62 * width
+
+    fig, ax = plt.subplots(
+        figsize=(8.9, 4.5)
+    )
+
+    # Thin 95% intervals.
     ax.errorbar(
         values,
         y,
-        xerr=[values - low95, high95 - values],
+        xerr=[
+            values - low95,
+            high95 - values,
+        ],
         fmt="none",
         ecolor=JOINT_COLOUR,
-        elinewidth=1.3,
+        elinewidth=1.2,
         capsize=3,
         zorder=1,
     )
+
+    # Thick 68% intervals.
     ax.errorbar(
         values,
         y,
-        xerr=[values - low68, high68 - values],
+        xerr=[
+            values - low68,
+            high68 - values,
+        ],
         fmt="o",
         color=JOINT_COLOUR,
         ecolor=JOINT_COLOUR,
@@ -363,28 +616,98 @@ def plot_native_multitask_effect(metrics_dir: Path, output: Path, title: str) ->
         capsize=0,
         zorder=2,
     )
-    ax.axvline(0.0, color=REFERENCE_COLOUR, linestyle="--", linewidth=1.2)
-    ax.set_yticks(y, [subset_labels[name] for name in subset_order])
-    ax.set_xlabel(r"$\Delta$AUC (joint $-$ classification-only)")
+
+    ax.axvline(
+        0.0,
+        color=REFERENCE_COLOUR,
+        linestyle="--",
+        linewidth=1.2,
+    )
+
+    ax.set_yticks(
+        y,
+        [
+            subset_labels[name]
+            for name in subset_order
+        ],
+    )
+    ax.set_xlabel(
+        r"$\Delta$AUC "
+        r"(joint $-$ classification-only)"
+    )
     ax.set_ylabel("")
-    span = max(abs(low95.min()), abs(high95.max()))
-    ax.set_xlim(-1.30 * span, 1.62 * span)
-    for yy, subset, value in zip(y, subset_order, values):
-        class_rej = rejection[(subset, "native_classification_only_score")]
-        joint_rej = rejection[(subset, "native_joint_score")]
-        relative = 100.0 * (joint_rej / class_rej - 1.0)
+    ax.set_xlim(x_left, x_right)
+    ax.set_ylim(
+        -0.45,
+        len(subset_order) - 0.55,
+    )
+    ax.grid(
+        axis="x",
+        alpha=0.18,
+    )
+
+    for yy, subset, value in zip(
+        y,
+        subset_order,
+        values,
+    ):
+        class_rej = rejection[
+            (
+                subset,
+                "native_classification_only_score",
+            )
+        ]
+        joint_rej = rejection[
+            (
+                subset,
+                "native_joint_score",
+            )
+        ]
+
+        relative = 100.0 * (
+            joint_rej / class_rej - 1.0
+        )
+
         ax.text(
-            1.05 * span,
+            annotation_x,
             yy,
-            rf"$\Delta$AUC={value:+.4f}" + "\n" + rf"$R_{{b}}$(50%): {relative:+.1f}%",
+            (
+                rf"$\Delta$AUC={value:+.4f}"
+                + "\n"
+                + rf"$\Delta R_b$(50%)={relative:+.1f}%"
+            ),
             va="center",
             ha="left",
-            fontsize=9.3,
+            fontsize=9.0,
         )
-    decorate_axis(ax, title=f"{title}: effect of joint reconstruction training")
-    fig.tight_layout()
-    save_figure(fig, output, "native_multitask_effect")
 
+    ax.text(
+        0.01,
+        0.02,
+        "Thick intervals: 68%   "
+        "Thin intervals: 95%",
+        transform=ax.transAxes,
+        ha="left",
+        va="bottom",
+        fontsize=7.8,
+        color=REFERENCE_COLOUR,
+    )
+
+    decorate_axis(
+        ax,
+        title=(
+            f"{title}: effect of joint "
+            "reconstruction training"
+        ),
+    )
+
+    fig.tight_layout()
+
+    save_figure(
+        fig,
+        output,
+        "native_multitask_effect",
+    )
 
 def plot_bootstrap(metrics_dir: Path, output: Path, title: str) -> None:
     summary_rows = read_csv(metrics_dir / "bootstrap_summary.csv")
@@ -462,15 +785,15 @@ def plot_control_nulls(controls_dir: Path, output: Path, title: str) -> None:
                 edgecolor=BACKGROUND_COLOUR,
                 label="Shuffled-event controls",
             )
-            paired = ax.axvline(
+            ax.axvline(
                 float(row["paired_auc"]), color=ALIGNED_COLOUR, linewidth=2.4,
                 label="Paired-event alignment",
             )
-            direct = ax.axvline(
+            ax.axvline(
                 float(row["direct_auc"]), color=DIRECT_COLOUR, linewidth=2.0,
                 linestyle="--", label="Direct head swap",
             )
-            median = ax.axvline(
+            ax.axvline(
                 float(row["median"]), color=BACKGROUND_COLOUR, linewidth=1.7,
                 linestyle=":", label="Shuffled median",
             )
@@ -506,65 +829,350 @@ def load_cka_summary(cka_root: Path, pair: str) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def plot_representation_geometry(cka_root: Path, output: Path, title: str) -> None:
-    summaries = {pair: load_cka_summary(cka_root, pair) for pair in PAIR_LABELS}
-    layer_labels = {
-        "block_0": "Block 1",
-        "block_1": "Block 2",
-        "block_2": "Block 3",
-        "final_event": "Pooled event",
+
+def plot_representation_geometry(
+    cka_root: Path,
+    output: Path,
+    title: str,
+) -> None:
+    summaries = {
+        pair: load_cka_summary(
+            cka_root,
+            pair,
+        )
+        for pair in PAIR_LABELS
     }
-    fig = plt.figure(figsize=(15.2, 9.0))
-    grid = fig.add_gridspec(2, 3, height_ratios=(1.0, 0.72), hspace=0.38, wspace=0.28)
+
+    layer_labels = {
+        "block_0": "MP block\n1",
+        "block_1": "MP block\n2",
+        "block_2": "MP block\n3",
+        "final_event": "Pooled\nevent",
+    }
+
+    pair_axes = {
+        "classification_vs_reconstruction": {
+            "source": "Classification-only",
+            "target": "Reconstruction-only",
+        },
+        "classification_vs_joint": {
+            "source": "Classification-only",
+            "target": "Joint",
+        },
+        "reconstruction_vs_joint": {
+            "source": "Reconstruction-only",
+            "target": "Joint",
+        },
+    }
+
+    def cell_label(value) -> str:
+        if value is None:
+            return "N/A"
+
+        numeric = float(value)
+
+        if 0.0 < numeric < 0.005:
+            return "<.005"
+
+        return f"{numeric:.2f}"
+
+    # ------------------------------------------------------------------
+    # Heatmaps only: do not compress them with the profile underneath.
+    # ------------------------------------------------------------------
+    fig, axes = plt.subplots(
+        1,
+        3,
+        figsize=(14.7, 4.9),
+        constrained_layout=True,
+    )
+
     image = None
-    for column, (pair, summary) in enumerate(summaries.items()):
-        left_names = [name for name in summary["left_representation_names"] if name != "classification_head_input"]
-        right_names = [name for name in summary["right_representation_names"] if name != "classification_head_input"]
-        left_indices = [summary["left_representation_names"].index(name) for name in left_names]
-        right_indices = [summary["right_representation_names"].index(name) for name in right_names]
-        full_matrix = summary["full_cross_layer_cka"]["all"]
-        matrix = [
-            [full_matrix[left_index][right_index] for right_index in right_indices]
-            for left_index in left_indices
+    any_undefined = False
+
+    for column, (
+        ax,
+        (pair, summary),
+    ) in enumerate(
+        zip(
+            axes,
+            summaries.items(),
+        )
+    ):
+        source_model = pair_axes[pair]["source"]
+        target_model = pair_axes[pair]["target"]
+
+        left_names = [
+            name
+            for name
+            in summary["left_representation_names"]
+            if name != "classification_head_input"
         ]
-        ax = fig.add_subplot(grid[0, column])
-        cmap = plt.get_cmap("viridis").copy()
-        cmap.set_bad("#bdbdbd")
-        image = ax.imshow(masked_cka_matrix(matrix), vmin=0, vmax=1, cmap=cmap, aspect="auto")
-        ax.set_xticks(range(len(right_names)), [layer_labels[name] for name in right_names], rotation=28, ha="right")
-        ax.set_yticks(range(len(left_names)), [layer_labels[name] for name in left_names])
-        decorate_axis(ax, title=PAIR_LABELS[pair])
-        for row in range(len(matrix)):
-            for col in range(len(matrix[row])):
-                value = matrix[row][col]
-                ax.text(col, row, "N/A" if value is None else f"{value:.2f}", ha="center", va="center", fontsize=9, color="black" if value is None else ("white" if value < 0.55 else "black"))
-        if column == 0:
-            ax.set_ylabel("Source-network depth")
-        ax.set_xlabel("Target-network depth")
+        right_names = [
+            name
+            for name
+            in summary["right_representation_names"]
+            if name != "classification_head_input"
+        ]
 
-    ax = fig.add_subplot(grid[1, :])
-    x = np.arange(len(REPRESENTATIONS))
-    for pair, summary in summaries.items():
-        values = [summary["corresponding_layer_cka"]["all"].get(name) for name in REPRESENTATIONS]
-        plot_cka_series(ax, x, values, PAIR_LABELS[pair], marker="o", linewidth=2.0)
-        if values[-1] is not None:
-            ax.text(x[-1] + 0.04, values[-1], f"{values[-1]:.2f}", va="center", fontsize=9)
-    ax.set_xticks(x, [layer_labels[name] for name in REPRESENTATIONS])
-    ax.set_xlim(-0.12, len(REPRESENTATIONS) - 0.72)
-    ax.set_ylim(0, 1.02)
-    ax.set_ylabel("Linear centred CKA")
-    ax.set_xlabel("Corresponding network depth")
-    decorate_axis(ax, title="Corresponding-layer similarity for all events")
-    ax.legend(loc="upper right", ncol=3, fontsize=9)
+        left_indices = [
+            summary[
+                "left_representation_names"
+            ].index(name)
+            for name in left_names
+        ]
+        right_indices = [
+            summary[
+                "right_representation_names"
+            ].index(name)
+            for name in right_names
+        ]
+
+        full_matrix = summary[
+            "full_cross_layer_cka"
+        ]["all"]
+
+        matrix = [
+            [
+                full_matrix[
+                    left_index
+                ][right_index]
+                for right_index
+                in right_indices
+            ]
+            for left_index
+            in left_indices
+        ]
+
+        cmap = plt.get_cmap(
+            "viridis"
+        ).copy()
+        cmap.set_bad("#c7c7c7")
+
+        image = ax.imshow(
+            masked_cka_matrix(matrix),
+            vmin=0,
+            vmax=1,
+            cmap=cmap,
+            aspect="equal",
+        )
+
+        ax.set_xticks(
+            range(len(right_names)),
+            [
+                layer_labels[name]
+                for name in right_names
+            ],
+            rotation=0,
+            ha="center",
+        )
+        ax.set_yticks(
+            range(len(left_names)),
+            [
+                layer_labels[name]
+                for name in left_names
+            ],
+        )
+
+        ax.set_xlabel(
+            f"{target_model} representation",
+            labelpad=8,
+        )
+
+        ax.set_ylabel(
+            f"{source_model} representation",
+            labelpad=8,
+        )
+
+        decorate_axis(
+            ax,
+            title=f"{source_model} ↔ {target_model}",
+            minor_ticks=False,
+        )
+
+        for row, row_values in enumerate(
+            matrix
+        ):
+            for col, value in enumerate(
+                row_values
+            ):
+                any_undefined = (
+                    any_undefined
+                    or value is None
+                )
+
+                colour = (
+                    "black"
+                    if (
+                        value is None
+                        or float(value) >= 0.55
+                    )
+                    else "white"
+                )
+
+                ax.text(
+                    col,
+                    row,
+                    cell_label(value),
+                    ha="center",
+                    va="center",
+                    fontsize=9.0,
+                    color=colour,
+                )
+
+        # Explicitly mark the corresponding-layer diagonal.
+        for index in range(
+            min(
+                len(left_names),
+                len(right_names),
+            )
+        ):
+            ax.add_patch(
+                Rectangle(
+                    (
+                        index - 0.5,
+                        index - 0.5,
+                    ),
+                    1,
+                    1,
+                    fill=False,
+                    edgecolor="white",
+                    linewidth=1.25,
+                    linestyle="--",
+                    alpha=0.8,
+                )
+            )
+
     if image is not None:
-        colourbar_axis = fig.add_axes([0.925, 0.555, 0.012, 0.315])
-        cbar = fig.colorbar(image, cax=colourbar_axis)
-        cbar.set_label("Linear centred CKA")
-    fig.legend(handles=[Patch(facecolor="#bdbdbd", edgecolor="none", label="N/A: zero event-to-event variance")], loc="lower center", frameon=False, fontsize=8)
-    fig.suptitle(f"{title}: representation geometry", y=0.995)
-    fig.subplots_adjust(left=0.07, right=0.90, bottom=0.08, top=0.93)
-    save_figure(fig, output, "representation_geometry")
+        colourbar = fig.colorbar(
+            image,
+            ax=list(axes),
+            shrink=0.88,
+            pad=0.025,
+        )
+        colourbar.set_label(
+            "Linear centred CKA"
+        )
 
+    fig.suptitle(
+        f"{title}: representation geometry"
+    )
+
+    if any_undefined:
+        fig.legend(
+            handles=[
+                Patch(
+                    facecolor="#c7c7c7",
+                    edgecolor="none",
+                    label=(
+                        "N/A: zero event-to-event "
+                        "variance"
+                    ),
+                )
+            ],
+            loc="lower center",
+            bbox_to_anchor=(0.5, -0.035),
+            frameon=False,
+            fontsize=8.2,
+        )
+
+    save_figure(
+        fig,
+        output,
+        "representation_geometry",
+    )
+
+    # ------------------------------------------------------------------
+    # Dedicated corresponding-layer profile.
+    # ------------------------------------------------------------------
+    fig, ax = plt.subplots(
+        figsize=(8.7, 4.7)
+    )
+
+    x = np.arange(
+        len(REPRESENTATIONS),
+        dtype=float,
+    )
+    offsets = (
+        -0.045,
+        0.0,
+        0.045,
+    )
+    markers = (
+        "o",
+        "s",
+        "D",
+    )
+
+    for offset, marker, (
+        pair,
+        summary,
+    ) in zip(
+        offsets,
+        markers,
+        summaries.items(),
+    ):
+        values = [
+            summary[
+                "corresponding_layer_cka"
+            ]["all"].get(name)
+            for name in REPRESENTATIONS
+        ]
+
+        plot_cka_series(
+            ax,
+            x + offset,
+            values,
+            PAIR_LABELS[pair],
+            marker=marker,
+            linewidth=1.9,
+        )
+
+    ax.set_xticks(
+        x,
+        [
+            layer_labels[name]
+            for name in REPRESENTATIONS
+        ],
+    )
+    ax.set_xlim(
+        -0.22,
+        len(REPRESENTATIONS) - 0.78,
+    )
+    ax.set_ylim(0, 1.02)
+    ax.set_ylabel(
+        "Linear centred CKA"
+    )
+    ax.set_xlabel(
+        "Corresponding network layer"
+    )
+    ax.grid(
+        axis="y",
+        alpha=0.18,
+    )
+
+    decorate_axis(
+        ax,
+        title=(
+            "Corresponding-layer similarity: "
+            "all events"
+        ),
+    )
+
+    ax.legend(
+        loc="upper center",
+        bbox_to_anchor=(0.5, 1.18),
+        ncol=3,
+        fontsize=8.7,
+        frameon=False,
+    )
+
+    fig.tight_layout()
+
+    save_figure(
+        fig,
+        output,
+        "representation_geometry_layers",
+    )
 
 def plot_cka(cka_root: Path, full_test_dir: Path, output: Path, title: str) -> None:
     summaries = {pair: load_cka_summary(cka_root, pair) for pair in PAIR_LABELS}

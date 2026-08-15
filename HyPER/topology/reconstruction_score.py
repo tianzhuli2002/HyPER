@@ -12,19 +12,12 @@ _TOPOLOGY_COMPONENT_COUNTS = {
 
 
 def normalise_reconstruction_topology(topology: str) -> str:
-    """Return the canonical representation-transfer topology name."""
-    value = str(topology).strip()
-    aliases = {
-        "ttbar1l": "ttbar1L",
-        "ttbar_single_lep": "ttbar1L",
-        "tth": "ttH",
-    }
-    canonical = aliases.get(value.lower(), value)
-    if canonical not in {"ttbar1L", "ttH"}:
+    """Validate the exact representation-transfer topology name."""
+    if topology not in {"ttbar1L", "ttH"}:
         raise ValueError(
             f"Unsupported reconstruction topology {topology!r}; expected ttbar1L or ttH."
         )
-    return canonical
+    return topology
 
 
 def required_truth_role_ids(topology: str) -> frozenset[int]:

@@ -15,7 +15,7 @@ import yaml
 
 from .prediction_io import load_hyper_prediction_output
 
-_CLASSIFICATION_TASKS = {"classification", "joint", "probe"}
+_CLASSIFICATION_TASKS = {"classification", "joint"}
 
 
 def load_prediction_frame(value: str | Path | pd.DataFrame) -> pd.DataFrame:
@@ -52,19 +52,15 @@ def classification_enabled(
     """Resolve classifier-column inclusion from one canonical task mode.
 
     ``explicit`` is retained for callers operating directly on a prediction
-    table.  Repository configs use ``task.mode``.  Legacy external configs are
-    accepted only at this I/O boundary so old checkpoints can still be inspected.
+    table.  Repository configs use the scalar ``task`` field.
     """
     if explicit is not None:
         return bool(explicit)
     cfg = load_config_mapping(config)
-    mode = str(cfg.get("task", {}).get("mode", "")).strip().lower().replace("-", "_")
-    if mode:
-        if mode not in {"reconstruction", "classification", "joint", "probe"}:
-            raise ValueError(f"Unsupported task.mode {mode!r}.")
-        return mode in _CLASSIFICATION_TASKS
-    legacy = cfg.get("classification", {}).get("enabled")
-    return bool(legacy) if legacy is not None else False
+    mode = cfg.get("task")
+    if mode not in {"reconstruction", "classification", "joint"}:
+        raise ValueError(f"Unsupported task {mode!r}.")
+    return mode in _CLASSIFICATION_TASKS
 
 
 def append_classifier_column(

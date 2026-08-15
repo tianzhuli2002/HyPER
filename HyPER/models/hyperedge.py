@@ -51,27 +51,18 @@ class HyperedgeModel(Module):
             if hasattr(layer, 'reset_parameters'):
                 layer.reset_parameters()
 
-    def __hyperedge_finding__(self, x, hyperedge_index, r):
+    def __hyperedge_finding__(self, x, hyperedge_index):
         idx = hyperedge_index.t().contiguous()
         if idx.numel() == 0:
             empty = idx.new_empty((0,))
             return x.index_select(0, empty)
-
-        r = int(r)
-        if r == 2:
-            return x.index_select(0, idx[:, 0]) + x.index_select(0, idx[:, 1])
-
-        if r == 3:
-            return (
-                x.index_select(0, idx[:, 0])
-                + x.index_select(0, idx[:, 1])
-                + x.index_select(0, idx[:, 2])
-            )
-
-        out = x.new_zeros((idx.size(0), x.size(-1)))
-        for j in range(r):
-            out = out + x.index_select(0, idx[:, j])
-        return out
+        if idx.size(1) != 3:
+            raise ValueError(f"HyPER requires three-object hyperedges, got {idx.size(1)} rows.")
+        return (
+            x.index_select(0, idx[:, 0])
+            + x.index_select(0, idx[:, 1])
+            + x.index_select(0, idx[:, 2])
+        )
 
     def weighting(self, x_hyper, batch_hyper, dim_size=None):
         if dim_size is None:
@@ -79,9 +70,9 @@ class HyperedgeModel(Module):
         coefficient = softmax(x_hyper, index=batch_hyper, dim_size=dim_size)
         return coefficient * relu(torch.mm(x_hyper, self.weight), inplace=True)
 
-    def forward(self, x, u, batch, hyperedge_index, batch_hyper, r):
+    def forward(self, x, u, batch, hyperedge_index, batch_hyper):
         x_hyper_nodes = self.mlp_x(torch.cat([x, u[batch]], dim=1).float())
-        x_hyper = self.__hyperedge_finding__(x_hyper_nodes, hyperedge_index, r)
+        x_hyper = self.__hyperedge_finding__(x_hyper_nodes, hyperedge_index)
         x_hyper_hat = self.weighting(x_hyper, batch_hyper, dim_size=int(u.size(0)))
         out = torch.cat([x_hyper, x_hyper_hat], dim=1).float()
         x_hat = self.x_hat(out)

@@ -19,9 +19,10 @@ import optuna
 import yaml
 from omegaconf import OmegaConf
 
-from HyPER.configuration import set_task_mode
+from HyPER.config_loader import compose_runtime_config
+from HyPER.configuration import configured_topology
 from HyPER.train import run_training, setup_torch_runtime
-from .coefficients import loss_coefficients
+from .coefficients import ALPHA_GRID, BETA_GRID, loss_coefficients
 from .configuration import configure_tuning_data_isolation
 from .monitor import BestObservedValidation
 from .search_space import sample_and_apply, validate_search_space
@@ -33,8 +34,6 @@ STAGE_MONITORS = {
     2: ("val_reco_mean_role_top1", "max"),
     3: ("val_auc", "max"),
 }
-BETA_GRID = [0.01, 0.02, 0.03, 0.05, 0.07, 0.10, 0.30, 0.50, 0.70]
-ALPHA_GRID = [0.05, 0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 0.90, 0.95]
 # Long GPU trials can legitimately spend substantially longer than the normal
 # Optuna heartbeat grace period between validation reports.  Keep heartbeats so
 # genuinely dead Slurm workers are eventually recovered, but never finalise a
@@ -58,29 +57,26 @@ def _atomic_json(path: Path, value) -> None:
     temporary.replace(path)
 
 
-def load_configs(base_config: str, tuning_config: str, overrides=None):
-    base = OmegaConf.load(base_config)
-    tuning_path = Path(tuning_config).expanduser().resolve()
-    common_path = tuning_path.parent / "common.yaml"
-    common = OmegaConf.load(common_path) if common_path.is_file() else OmegaConf.create({})
-    tune = OmegaConf.load(tuning_path)
-    return OmegaConf.merge(
-        base, common, tune, OmegaConf.from_dotlist(list(overrides or []))
-    )
+def load_config(config_name: str, overrides=None):
+    """Start tuning from one standalone production config."""
+    base = compose_runtime_config(config_name)
+    tuning_path = Path(__file__).resolve().parents[2] / "configs/tuning/common.yaml"
+    tuning = OmegaConf.load(tuning_path)
+    return OmegaConf.merge(base, tuning, OmegaConf.from_dotlist(list(overrides or [])))
 
 
 def configure_stage(cfg, stage: int, trial, frozen_alpha=None):
     cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))
     if stage == 1:
-        set_task_mode(cfg, "reconstruction")
+        cfg.task = "reconstruction"
+        cfg.loss.pop("classification_weight", None)
         cfg.loss.edge_weight = 0.5
         cfg.loss.hyperedge_weight = 0.5
-        cfg.loss.classification_weight = 0.0
         cfg, params = sample_and_apply(trial, cfg, cfg.tuning.search_space)
     elif stage == 2:
         alpha = float(trial.suggest_categorical("alpha", list(cfg.tuning.alpha_grid)))
         params = {"alpha": alpha}
-        set_task_mode(cfg, "joint")
+        cfg.task = "joint"
         for key, value in loss_coefficients(alpha, 0.05).items():
             cfg.loss[key] = value
     elif stage == 3:
@@ -88,7 +84,7 @@ def configure_stage(cfg, stage: int, trial, frozen_alpha=None):
             raise ValueError("Stage 3 requires the selected Stage 2 alpha.")
         beta = float(trial.suggest_categorical("beta", list(cfg.tuning.beta_grid)))
         params = {"beta": beta, "frozen_alpha": float(frozen_alpha)}
-        set_task_mode(cfg, "joint")
+        cfg.task = "joint"
         for key, value in loss_coefficients(float(frozen_alpha), beta).items():
             cfg.loss[key] = value
     else:
@@ -248,16 +244,11 @@ def objective_factory(cfg, stage: int, frozen_alpha=None):
             trial_cfg.tuning.output_dir = str(trial_dir)
             trial_cfg.paths.training_manifest = str(trial_dir / "exploratory_training_manifest.json")
             trial_cfg.paths.savedir = str(trial_dir / "logs")
-            trial_cfg.trainer.run_test_after_fit = False
             trial_cfg.trainer.epochs = int(cfg.tuning.max_epochs)
             if stage == 1:
                 trial_cfg.trainer.min_epochs = int(cfg.tuning.min_epochs)
             trial_cfg.early_stopping.enabled = True
-            trial_cfg.early_stopping.monitor = monitor
-            trial_cfg.early_stopping.mode = mode
             trial_cfg.early_stopping.patience = int(cfg.tuning.early_stopping_patience)
-            trial_cfg.lr_scheduler.monitor = monitor
-            trial_cfg.lr_scheduler.mode = mode
             if stage in (2, 3):
                 OmegaConf.update(
                     trial_cfg, "validation_diagnostics.role_ranking_enabled", True,
@@ -508,7 +499,7 @@ def run_worker(cfg, stage: int, frozen_alpha=None, worker_deadline=None, summary
     destination = Path(summary_path) if summary_path else output_dir / "workers" / f"worker_{os.getenv('SLURM_ARRAY_TASK_ID', os.getpid())}.json"
     local = [trial for trial in study.get_trials(deepcopy=False) if trial.number in local_trials]
     _atomic_json(destination, {
-        "topology": os.getenv("TOPOLOGY", str(cfg.get("config_name", "unknown"))),
+        "topology": configured_topology(cfg),
         "stage": stage,
         "slurm_job_id": os.getenv("SLURM_JOB_ID"),
         "slurm_array_task_id": os.getenv("SLURM_ARRAY_TASK_ID"),
@@ -574,7 +565,7 @@ def parse_args():
     prep.add_argument("--graph-config")
     for command in ("worker", "init"):
         worker = sub.add_parser(command)
-        worker.add_argument("--base-config", required=True); worker.add_argument("--tuning-config", required=True)
+        worker.add_argument("--config-name", required=True)
         worker.add_argument("--stage", required=True, type=int, choices=(1, 2, 3))
         worker.add_argument("--frozen-alpha", type=float)
         worker.add_argument("--worker-deadline", type=float)
@@ -593,7 +584,7 @@ def main():
         print(json.dumps(result, indent=2, sort_keys=True))
         return
     setup_torch_runtime()
-    cfg = load_configs(args.base_config, args.tuning_config, args.override)
+    cfg = load_config(args.config_name, args.override)
     validate_search_space(cfg, cfg.tuning.search_space) if args.stage == 1 else None
     if args.command == "init":
         study = build_study(cfg, args.stage)

@@ -181,15 +181,17 @@ def main() -> int:
         "representations": {
             name: representation_diagnostics(output[name]) for name in health_names
         },
-        "aliases": {
-            "classification_head_input": {
-                "target": "final_event",
-                "equal_values": bool(np.array_equal(output["classification_head_input"], output["final_event"])),
-                "physically_stored_twice_in_npz": True,
-                "duplicate_raw_bytes": int(output["final_event"].nbytes),
-            }
-        },
+        "aliases": {},
     }
+    if "classification_head_input" in output and "final_event" in output:
+        health["aliases"]["classification_head_input"] = {
+            "target": "final_event",
+            "equal_values": bool(
+                np.array_equal(output["classification_head_input"], output["final_event"])
+            ),
+            "physically_stored_twice_in_npz": True,
+            "duplicate_raw_bytes": int(output["final_event"].nbytes),
+        }
     (destination.parent / f"{destination.stem}_health.json").write_text(
         json.dumps(health, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8"
     )

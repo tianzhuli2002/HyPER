@@ -71,7 +71,6 @@ from HyPER.topology.prediction_io import (
 from HyPER.topology.joint_reco_plotting import (
     H5_LABEL_CANDIDATES,
     binary_labels_from_h5_data,
-    binary_labels_from_h5_handle,
     category_masks,
     category_summary_from_counts,
     plot_joint_sb,
@@ -335,19 +334,6 @@ def njet_bin(n_jets: int) -> str:
     return "under6"
 
 
-def label_set_for_indices(indices: list[int], labels: np.ndarray) -> set[int]:
-    out: set[int] = set()
-
-    for idx in indices:
-        idx = int(idx)
-        if 0 <= idx < len(labels):
-            value = labels[idx]
-            if np.isfinite(value):
-                out.add(int(value))
-
-    return out
-
-
 def label_tuple_for_indices(indices: list[int], labels: np.ndarray) -> str:
     out = []
 
@@ -439,10 +425,6 @@ def evaluate_event(
     reco_eval_event = int(is_signal_eval == 1 and fully_matched and njet >= 6)
 
     tlep_nodes = as_node_list(row.get("HyPER_best_tlep"), 3)
-    thad_nodes = as_node_list(row.get("HyPER_best_thad"), 3)
-    whad_nodes = as_node_list(row.get("HyPER_best_whad"), 2)
-    higgs_nodes = as_node_list(row.get("HyPER_best_higgs"), 2)
-
     b_lep_idx = int(row.get("HyPER_best_blep", -1))
     b_had_idx = int(row.get("HyPER_best_bhad", -1))
 
@@ -460,12 +442,6 @@ def evaluate_event(
 
     thad_indices = [idx for idx in [b_had_idx] + whad_indices if idx >= 0]
     tlep_jet_indices = [b_lep_idx] if b_lep_idx >= 0 else []
-
-    tlep_labels = label_set_for_indices(tlep_jet_indices, labels)
-    thad_labels = label_set_for_indices(thad_indices, labels)
-    whad_labels = label_set_for_indices(whad_indices, labels)
-    higgs_labels = label_set_for_indices(higgs_indices, labels)
-
     b_lep_label = label_at(b_lep_idx, labels)
     b_had_label = label_at(b_had_idx, labels)
     whad_label_values = [label_at(idx, labels) for idx in whad_indices]
@@ -1150,7 +1126,7 @@ def binary_roc(labels: np.ndarray, scores: np.ndarray) -> tuple[np.ndarray, np.n
     tpr = np.concatenate(([0.0], tps / positives, [1.0]))
     fpr = np.concatenate(([0.0], fps / negatives, [1.0]))
 
-    return fpr, tpr, float(np.trapz(tpr, fpr))
+    return fpr, tpr, float(np.trapezoid(tpr, fpr))
 
 
 def append_csv(path: Path, rows: pd.DataFrame, write_header: bool) -> None:
@@ -1271,8 +1247,6 @@ def main() -> None:
                 raise KeyError(f"Missing required dataset {required}")
 
         n_h5_events = len(handle["INPUTS/JET"])
-
-        start = 0
 
         for prediction_chunk in iter_hyper_prediction_parts(
             args.prediction_output,

@@ -11,9 +11,7 @@ import numpy as np
 import yaml
 from omegaconf import OmegaConf
 
-from HyPER.configuration import set_task_mode
 from HyPER.data import HyPERDataModule
-from HyPER.models import HyPERModel
 from HyPER.train import _file_sha256, run_training, setup_torch_runtime
 from HyPER.factories import build_model, graph_config, plain
 from .configuration import configure_effective_graph_dataset, configure_tuning_data_isolation
@@ -50,10 +48,10 @@ def configure_candidate(args, trial, output):
     cfg = OmegaConf.load(_require_file(args.base_config, "promotion base config"))
     for path, value in trial.params.items():
         OmegaConf.update(cfg, path, value, merge=False, force_add=False)
-    set_task_mode(cfg, "reconstruction")
+    cfg.task = "reconstruction"
     cfg.loss.edge_weight = .5
     cfg.loss.hyperedge_weight = .5
-    cfg.loss.classification_weight = 0.
+    cfg.loss.pop("classification_weight", None)
     if getattr(args, "dataset_root", None) is not None:
         configure_effective_graph_dataset(
             cfg, dataset_root=args.dataset_root, dataset_name=args.dataset_name
@@ -69,13 +67,8 @@ def configure_candidate(args, trial, output):
     cfg.paths.savedir = str(output / "logs")
     cfg.paths.training_manifest = str(output / "training_manifest.json")
     cfg.trainer.epochs = args.max_epochs
-    cfg.trainer.run_test_after_fit = False
     cfg.early_stopping.enabled = True
-    cfg.early_stopping.monitor = "val_reconstruction_loss"
-    cfg.early_stopping.mode = "min"
     cfg.early_stopping.patience = args.patience
-    cfg.lr_scheduler.monitor = "val_reconstruction_loss"
-    cfg.lr_scheduler.mode = "min"
     if args.limit_train_batches is not None:
         cfg.trainer.limit_train_batches = args.limit_train_batches
     if args.limit_val_batches is not None:
@@ -305,13 +298,12 @@ def select(args):
     winner, path = min(entries, key=rank)
     cfg = OmegaConf.load(args.base_config)
     for dotted, value in winner["parameters"].items(): OmegaConf.update(cfg, dotted, value, merge=False, force_add=False)
-    set_task_mode(cfg, "reconstruction")
-    cfg.loss.edge_weight = .5; cfg.loss.hyperedge_weight = .5; cfg.loss.classification_weight = 0.
+    cfg.task = "reconstruction"
+    cfg.loss.edge_weight = .5; cfg.loss.hyperedge_weight = .5; cfg.loss.pop("classification_weight", None)
     contract_path = path.parent / "promotion_manifest.json"
     contract = json.loads(_require_file(contract_path, "winning promotion manifest").read_text())
     cfg.dataset.split.cache_path = contract["canonical_split"]
     cfg.dataset.split.require_existing = True
-    cfg.dataset.split.predict_split = None
     cfg.predicting.split = None
     cfg.predicting.source_indices_file = None
     if "tuning" in cfg:

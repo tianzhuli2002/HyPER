@@ -3,6 +3,7 @@ __pycache__/
 .pytest_cache/
 .coverage
 htmlcov/
+local/
 
 # Hydra, training and tuning runtime products
 outputs/

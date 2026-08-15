@@ -1,4 +1,3 @@
-from pathlib import Path
 import hydra
 import torch
 
@@ -6,6 +5,7 @@ from omegaconf import DictConfig, OmegaConf
 from torch.export.dynamic_shapes import Dim
 
 from HyPER.checkpoints import resolve_checkpoint
+from HyPER.configuration import task_flags, validate_runtime_config
 from HyPER.models import HyPERModel
 
 
@@ -33,7 +33,7 @@ class _ONNXOutputAdapter(torch.nn.Module):
         return cls_out
 
 
-@hydra.main(version_base=None, config_path="../configs", config_name="default")
+@hydra.main(version_base=None, config_path="../configs", config_name="ttbar1L_reconstruction")
 def Onnx(cfg : DictConfig) -> None:
     r"""Convert a trained network model to Onnx.
 
@@ -41,6 +41,7 @@ def Onnx(cfg : DictConfig) -> None:
         cfg (str): a `.yaml` file, stores training related parameters. (default: :obj:`str`=None).
     """
     print(OmegaConf.to_yaml(cfg))
+    _, task = validate_runtime_config(cfg)
 
     # Map location
     predict_with = cfg.onnx_export.accelerator
@@ -49,14 +50,20 @@ def Onnx(cfg : DictConfig) -> None:
     # Load checkpoints
     ckpt_file = resolve_checkpoint(
         cfg.onnx_export.checkpoint,
-        cfg.onnx_export.model_directory,
         purpose="ONNX checkpoint",
     )
     model = HyPERModel.load_from_checkpoint(str(ckpt_file), map_location=map_location)
+    classification_enabled, reconstruction_enabled = task_flags(task)
+    if (
+        model.classification_enabled != classification_enabled
+        or model.reconstruction_enabled != reconstruction_enabled
+    ):
+        raise RuntimeError(
+            f"ONNX checkpoint heads do not match configured task {task!r}."
+        )
 
     model.eval()
-    classification_enabled = bool(getattr(model, 'classification_enabled', True))
-    export_model = _ONNXOutputAdapter(model, include_classification=classification_enabled)
+    export_model = _ONNXOutputAdapter(model, include_classification=classification_enabled).eval()
     if model.reconstruction_enabled and classification_enabled:
         output_names = ['hyperedge_score', 'batch_hyperedge', 'edge_score', 'classification_logit']
     elif model.reconstruction_enabled:
@@ -74,19 +81,19 @@ def Onnx(cfg : DictConfig) -> None:
             torch.randn((72,hparams['edge_in_channels'])),
             torch.randn((2,hparams['global_in_channels'])),
             torch.LongTensor([0,0,0,0,0,0,1,1,1,1,1,1,1]),
-            torch.randint(0,12,(hparams['hyperedge_order'],55)),
+            torch.randint(0,12,(3,55)),
             torch.cat([torch.full([20],0, dtype=torch.int64),torch.full([35],1, dtype=torch.int64)],dim=0)
         ),
         dynamo=True,
         opset_version=18,
         input_names=['x_s', 'edge_index', 'edge_attr_s', 'u_s', 'batch', 'edge_index_h', 'batch_hyperedge'],
-        dynamic_shapes={'x_s'               : {0 : Dim.DYNAMIC},
-                        'edge_index'        : {1 : Dim.DYNAMIC},
-                        'edge_attr_s'       : {0 : Dim.DYNAMIC},
-                        'u_s'               : {0 : Dim.DYNAMIC},
-                        'batch'             : {0 : Dim.DYNAMIC},
-                        'edge_index_h'      : {1 : Dim.DYNAMIC},
-                        'batch_hyperedge': {0 : Dim.DYNAMIC}},
+        dynamic_shapes={'x'                 : {0 : Dim.AUTO},
+                        'edge_index'        : {1 : Dim.AUTO},
+                        'edge_attr'         : {0 : Dim.AUTO},
+                        'u'                 : {0 : Dim.AUTO},
+                        'batch'             : {0 : Dim.AUTO},
+                        'hyperedge_index'   : {1 : Dim.AUTO},
+                        'hyperedge_index_batch': {0 : Dim.AUTO}},
         output_names = output_names,
     )
 

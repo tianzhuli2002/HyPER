@@ -7,7 +7,6 @@ import argparse
 import json
 import logging
 import math
-import shutil
 import sys
 import time
 from collections import Counter
@@ -105,10 +104,6 @@ TTH_RECO_GLOBAL_DTYPE = np.dtype(
         ("higgs_valid", "f4"),
     ]
 )
-
-# Backwards-compatible local aliases for helper code that still refers to the
-# original names internally.
-RECO_GLOBAL_DTYPE = TTBAR_SL_RECO_GLOBAL_DTYPE
 
 PRIMARY_INPUT_PATHS = [
     "INPUTS/TOP_HAD",

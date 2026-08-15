@@ -1,169 +1,164 @@
-"""Canonical HyPER topology and task configuration helpers.
-
-The public configuration surface uses exactly two topology names and four task
-modes.  Legacy external configs are still readable so existing promoted
-checkpoints can be evaluated, but current repository configs do not expose the
-old pair of task booleans.
-"""
+"""Strict production configuration checks for the supported HyPER analyses."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Any
 
 from omegaconf import DictConfig, OmegaConf
 
+
 CANONICAL_TOPOLOGIES = ("ttbar1L", "ttH")
-CANONICAL_TASKS = ("reconstruction", "classification", "joint", "probe")
+CANONICAL_TASKS = ("reconstruction", "classification", "joint")
 
-_TOPOLOGY_ALIASES = {
-    "ttbar1l": "ttbar1L",
-    "ttbar_single_lep": "ttbar1L",
-    "tth": "ttH",
+_SECTION_KEYS = {
+    "general": {"seed"},
+    "dataset": {
+        "root", "source_h5_path", "train_set", "predict_set", "batch_size",
+        "drop_last", "num_workers", "pin_memory", "persistent_workers",
+        "prefetch_factor", "split",
+    },
+    "model": {
+        "message_feats", "contraction_feats", "dropout", "num_message_passing_layers",
+    },
+    "optimizer": {"learning_rate", "weight_decay"},
+    "lr_scheduler": {"factor", "patience", "min_lr", "frequency"},
+    "input": {
+        "padding", "nodes", "node_features", "node_feature_transforms",
+        "node_transforms", "edge_features", "global_features", "global_transforms",
+    },
+    "target": {"edge", "hyperedge"},
+    "trainer": {
+        "accelerator", "devices", "epochs", "min_epochs", "precision",
+        "gradient_clip_val", "log_every_n_steps", "check_val_every_n_epoch",
+        "limit_train_batches", "limit_val_batches", "max_steps",
+    },
+    "early_stopping": {"enabled", "patience", "min_delta"},
+    "validation_diagnostics": {
+        "role_ranking_enabled", "classification_metrics_enabled", "every_n_epochs",
+        "max_events",
+    },
+    "paths": {"savedir", "training_manifest"},
+    "training": {"resume_from_checkpoint"},
+    "predicting": {
+        "accelerator", "split", "checkpoint", "save_as", "batch_size",
+        "chunk_size_events", "max_events", "source_indices_file",
+        "memory_log_every_batches", "overwrite", "include_raw", "strategy",
+    },
+    "onnx_export": {"accelerator", "checkpoint", "save_as"},
 }
 
 
-@dataclass(frozen=True)
-class TaskSpec:
-    mode: str
-    classification_enabled: bool
-    reconstruction_enabled: bool
-    probe_enabled: bool
-    prediction_product: str
+def _validate_schema(cfg: DictConfig) -> None:
+    allowed_top = {"topology", "task", "loss", "tuning", "tuning_ancestry", *_SECTION_KEYS}
+    unexpected = set(cfg) - allowed_top
+    if unexpected:
+        raise ValueError(f"Unsupported top-level configuration keys: {sorted(unexpected)}.")
+    for section, allowed in _SECTION_KEYS.items():
+        value = OmegaConf.select(cfg, section, default=None)
+        if not isinstance(value, DictConfig):
+            raise ValueError(f"Configuration section {section!r} must be a mapping.")
+        unknown = set(value) - allowed
+        if unknown:
+            raise ValueError(f"Unsupported {section} configuration keys: {sorted(unknown)}.")
+    split = cfg.dataset.split
+    allowed_split = {
+        "train_fraction", "val_fraction", "test_fraction", "stratify", "seed",
+        "cache_path", "require_existing",
+    }
+    unknown_split = set(split) - allowed_split
+    if unknown_split:
+        raise ValueError(f"Unsupported dataset.split keys: {sorted(unknown_split)}.")
+    for path in (
+        "dataset.drop_last", "dataset.pin_memory", "dataset.persistent_workers",
+        "dataset.split.stratify", "dataset.split.require_existing",
+        "early_stopping.enabled", "predicting.overwrite", "predicting.include_raw",
+    ):
+        value = OmegaConf.select(cfg, path)
+        if type(value) is not bool:
+            raise TypeError(f"{path} must be a YAML boolean, got {value!r}.")
 
 
-_TASK_SPECS = {
-    "reconstruction": TaskSpec("reconstruction", False, True, False, "selected"),
-    "classification": TaskSpec("classification", True, False, False, "classifier"),
-    "joint": TaskSpec("joint", True, True, False, "selected"),
-    "probe": TaskSpec("probe", True, False, True, "classifier"),
-}
+def _choice(value: Any, *, name: str, allowed: tuple[str, ...]) -> str:
+    if not isinstance(value, str) or value not in allowed:
+        choices = ", ".join(allowed)
+        raise ValueError(f"{name} must be exactly one of: {choices}; got {value!r}.")
+    return value
 
 
 def canonical_topology(value: Any) -> str:
-    """Return the canonical topology name or raise a precise error."""
-    if value is None or not str(value).strip():
-        raise ValueError(
-            "A topology is required. Choose exactly one of: ttbar1L, ttH."
-        )
-    raw = str(value).strip()
-    if raw in CANONICAL_TOPOLOGIES:
-        return raw
-    normalised = raw.replace(" ", "_").lower()
-    try:
-        return _TOPOLOGY_ALIASES[normalised]
-    except KeyError as exc:
-        raise ValueError(
-            f"Unsupported topology {raw!r}. Choose exactly one of: "
-            f"{', '.join(CANONICAL_TOPOLOGIES)}."
-        ) from exc
-
-
-def _legacy_task_mode(cfg: DictConfig) -> str | None:
-    """Read old external configs without keeping the old toggles public."""
-    classification = OmegaConf.select(cfg, "classification.enabled", default=None)
-    reconstruction = OmegaConf.select(cfg, "reconstruction.enabled", default=None)
-    probe = OmegaConf.select(cfg, "probe.enabled", default=False)
-    if classification is None and reconstruction is None:
-        return None
-    classification = bool(classification)
-    reconstruction = bool(reconstruction)
-    if bool(probe):
-        if not classification or reconstruction:
-            raise ValueError(
-                "Legacy probe configuration must enable classification and disable reconstruction."
-            )
-        return "probe"
-    if classification and reconstruction:
-        return "joint"
-    if classification:
-        return "classification"
-    if reconstruction:
-        return "reconstruction"
-    raise ValueError("At least one HyPER task must be enabled.")
-
-
-def task_spec(cfg_or_mode: DictConfig | str) -> TaskSpec:
-    """Resolve one canonical task mode and its derived behaviour."""
-    if isinstance(cfg_or_mode, str):
-        mode = cfg_or_mode
-    else:
-        mode = OmegaConf.select(cfg_or_mode, "task.mode", default=None)
-        if mode is None or not str(mode).strip():
-            mode = _legacy_task_mode(cfg_or_mode)
-    if mode is None or not str(mode).strip():
-        raise ValueError(
-            "A task is required. Choose exactly one of: reconstruction, "
-            "classification, joint, probe."
-        )
-    mode = str(mode).strip().lower().replace("-", "_")
-    aliases = {
-        "reconstruction_only": "reconstruction",
-        "classification_only": "classification",
-        "frozen_probe": "probe",
-    }
-    mode = aliases.get(mode, mode)
-    try:
-        return _TASK_SPECS[mode]
-    except KeyError as exc:
-        raise ValueError(
-            f"Unsupported task {mode!r}. Choose exactly one of: "
-            f"{', '.join(CANONICAL_TASKS)}."
-        ) from exc
+    """Validate the one topology spelling used by production HyPER."""
+    return _choice(value, name="topology", allowed=CANONICAL_TOPOLOGIES)
 
 
 def configured_topology(cfg: DictConfig) -> str:
-    """Resolve the canonical topology from current or legacy config locations."""
-    value = OmegaConf.select(cfg, "topology", default=None)
-    if value is None:
-        value = OmegaConf.select(cfg, "predicting.topology", default=None)
-    return canonical_topology(value)
+    return canonical_topology(OmegaConf.select(cfg, "topology", default=None))
 
 
-def validate_task_losses(cfg: DictConfig, spec: TaskSpec | None = None) -> None:
-    """Reject task/loss combinations that silently optimise the wrong objective."""
-    spec = task_spec(cfg) if spec is None else spec
-    edge = float(OmegaConf.select(cfg, "loss.edge_weight", default=0.0))
-    hyperedge = float(OmegaConf.select(cfg, "loss.hyperedge_weight", default=0.0))
-    classification = float(
-        OmegaConf.select(cfg, "loss.classification_weight", default=0.0)
+def configured_task(cfg: DictConfig) -> str:
+    """Validate the scalar task field used by every standalone config."""
+    return _choice(
+        OmegaConf.select(cfg, "task", default=None),
+        name="task",
+        allowed=CANONICAL_TASKS,
     )
-    if min(edge, hyperedge, classification) < 0:
-        raise ValueError("Loss weights must be non-negative.")
-    if spec.reconstruction_enabled and edge + hyperedge <= 0:
-        raise ValueError(
-            f"Task {spec.mode!r} requires a positive reconstruction loss weight."
-        )
-    if not spec.reconstruction_enabled and (edge != 0 or hyperedge != 0):
-        raise ValueError(
-            f"Task {spec.mode!r} must set edge_weight=0 and hyperedge_weight=0."
-        )
-    if spec.classification_enabled and classification <= 0:
-        raise ValueError(
-            f"Task {spec.mode!r} requires classification_weight > 0."
-        )
-    if not spec.classification_enabled and classification != 0:
-        raise ValueError(
-            f"Task {spec.mode!r} must set classification_weight=0."
-        )
 
 
-def validate_runtime_config(cfg: DictConfig) -> tuple[str, TaskSpec]:
-    """Validate the small set of choices that define every production run."""
+def task_flags(task: str) -> tuple[bool, bool]:
+    """Return ``(classification_enabled, reconstruction_enabled)`` for a task."""
+    task = _choice(task, name="task", allowed=CANONICAL_TASKS)
+    return task in {"classification", "joint"}, task in {"reconstruction", "joint"}
+
+
+def _required_weight(cfg: DictConfig, name: str) -> float:
+    value = OmegaConf.select(cfg, f"loss.{name}", default=None)
+    if value is None:
+        raise ValueError(f"task={configured_task(cfg)!r} requires loss.{name}.")
+    value = float(value)
+    if value < 0:
+        raise ValueError(f"loss.{name} must be non-negative.")
+    return value
+
+
+def validate_task_losses(cfg: DictConfig, task: str | None = None) -> None:
+    """Require only the loss terms that exist for the selected model heads."""
+    task = configured_task(cfg) if task is None else _choice(
+        task, name="task", allowed=CANONICAL_TASKS
+    )
+    loss = OmegaConf.select(cfg, "loss", default=None)
+    if task == "classification" and loss is None:
+        return
+    if not isinstance(loss, DictConfig):
+        raise ValueError(f"task={task!r} requires a loss mapping.")
+    names = set(loss.keys())
+    expected = {
+        "reconstruction": {"edge_weight", "hyperedge_weight"},
+        "classification": set(),
+        "joint": {"edge_weight", "hyperedge_weight", "classification_weight"},
+    }[task]
+    unexpected = names - expected
+    if unexpected:
+        raise ValueError(f"task={task!r} has irrelevant loss settings: {sorted(unexpected)}.")
+    if task != "classification" and (
+        _required_weight(cfg, "edge_weight") + _required_weight(cfg, "hyperedge_weight") <= 0
+    ):
+        raise ValueError(f"task={task!r} requires a positive reconstruction loss weight.")
+    if task == "joint" and _required_weight(cfg, "classification_weight") <= 0:
+        raise ValueError(f"task={task!r} requires loss.classification_weight > 0.")
+
+
+def config_name(cfg: DictConfig) -> str:
+    """Return the unique human-readable identifier implied by topology and task."""
+    topology, task = configured_topology(cfg), configured_task(cfg)
+    return f"{topology}_{task}"
+
+
+def validate_runtime_config(cfg: DictConfig) -> tuple[str, str]:
+    """Validate the compact, explicit choices defining a production run."""
+    _validate_schema(cfg)
     topology = configured_topology(cfg)
-    spec = task_spec(cfg)
-    validate_task_losses(cfg, spec)
-    if spec.probe_enabled and not bool(OmegaConf.select(cfg, "probe.enabled", default=True)):
-        raise ValueError("Task 'probe' requires a probe configuration section.")
-    return topology, spec
-
-
-def set_task_mode(cfg: DictConfig, mode: str) -> TaskSpec:
-    """Set a canonical task in mutable tuning configs and remove old toggles."""
-    spec = task_spec(mode)
-    OmegaConf.update(cfg, "task.mode", spec.mode, merge=False, force_add=True)
-    if "classification" in cfg and isinstance(cfg.classification, DictConfig):
-        cfg.classification.pop("enabled", None)
-    if "reconstruction" in cfg and isinstance(cfg.reconstruction, DictConfig):
-        cfg.reconstruction.pop("enabled", None)
-    return spec
+    task = configured_task(cfg)
+    prediction_split = OmegaConf.select(cfg, "predicting.split", default=None)
+    if prediction_split is not None:
+        _choice(prediction_split, name="predicting.split", allowed=("train", "val", "test"))
+    validate_task_losses(cfg, task)
+    return topology, task

@@ -61,8 +61,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--model-label",
-        default=None,
-        help="Optional plot title; inferred from the output path when omitted.",
+        default="HyPER classification",
+        help="Plot title.",
     )
     parser.add_argument(
         "--experiment-label",
@@ -122,26 +122,6 @@ def load_prediction_columns(
 
     return frame.loc[:, columns].copy()
 
-
-
-def infer_model_label(prediction_path: Path) -> str:
-    value = str(prediction_path).lower()
-
-    if "ttbar1l" in value or "ttbar_sl" in value:
-        topology = "ttbar single-lepton"
-    elif "tth" in value:
-        topology = "ttH single-lepton"
-    else:
-        topology = "HyPER classification"
-
-    if "classification_only" in value:
-        mode = "classification-only"
-    elif "joint" in value:
-        mode = "joint reconstruction and classification"
-    else:
-        mode = ""
-
-    return f"{topology} — {mode}" if mode else topology
 
 
 def decorate_axis(
@@ -474,11 +454,7 @@ def main() -> None:
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
-    model_label = (
-        args.model_label
-        if args.model_label
-        else infer_model_label(args.prediction_output)
-    )
+    model_label = args.model_label
 
     frame = load_prediction_columns(
         args.prediction_output,
@@ -533,11 +509,6 @@ def main() -> None:
     accuracy = float(accuracy_score(truth, prediction))
 
     bins = np.linspace(0.0, 1.0, args.bins + 1)
-
-    all_groups = [
-        ("Background", background_score, BACKGROUND_COLOUR),
-        ("All signal", signal_score, SIGNAL_COLOUR),
-    ]
 
     category_groups = [
         ("Background", background_score, BACKGROUND_COLOUR),

@@ -18,29 +18,12 @@ import torch
 from omegaconf import DictConfig, OmegaConf
 
 from HyPER.checkpoints import checkpoint_metadata, resolve_checkpoint
-from HyPER.configuration import TaskSpec, validate_runtime_config
+from HyPER.configuration import task_flags, validate_runtime_config
 from HyPER.data import HyPERDataModule
 from HyPER.factories import graph_config, plain
 from HyPER.models import HyPERModel
 from HyPER.topology.ttbar import reconstruct_ttbar1l
 from HyPER.topology.tth import reconstruct_tth
-
-
-TOPOLOGY_REGISTRY = {
-    "ttbar1L": reconstruct_ttbar1l,
-    "ttH": reconstruct_tth,
-}
-
-
-def plain(value):
-    return OmegaConf.to_container(value, resolve=True) if OmegaConf.is_config(value) else value
-
-
-def _graph_config(cfg: DictConfig) -> dict:
-    graph = plain(OmegaConf.create({"input": cfg.input, "target": cfg.target}))
-    graph.setdefault("target", {})["encoding"] = "typed"
-    return graph
-
 
 
 def symmetrise_directed_edge_logits(logits: torch.Tensor, num_nodes: int):
@@ -71,7 +54,7 @@ def _nonbackground_score(probabilities: torch.Tensor) -> list[float]:
     return probabilities[:, :-1].max(dim=1).values.cpu().tolist()
 
 
-def _raw_frame(predictions: list[dict], hyperedge_order: int, edge_names, hyperedge_names) -> pd.DataFrame:
+def _raw_frame(predictions: list[dict], edge_names, hyperedge_names) -> pd.DataFrame:
     rows = []
     for prediction in predictions:
         count = len(prediction["node_counts"])
@@ -111,7 +94,7 @@ def _raw_frame(predictions: list[dict], hyperedge_order: int, edge_names, hypere
                     prediction["edge_logits"][event].detach().cpu(), n_nodes
                 )
                 edge_probs = torch.softmax(edge_logits, dim=1)
-                hyperedges = list(combinations(range(n_nodes), int(hyperedge_order)))
+                hyperedges = list(combinations(range(n_nodes), 3))
                 if hyper_logits.size(0) != len(hyperedges):
                     raise ValueError("Hyperedge logits do not align with unordered hyperedge combinations.")
                 row.update({
@@ -202,11 +185,15 @@ def _format_output(
     elif mode == "raw":
         output = raw.copy()
     else:
-        topology = TOPOLOGY_REGISTRY[topology_name]
         topology_kwargs = {"classification": "HyPER_CLS_PROB" in raw.columns}
-        if topology_name == "ttH" and topology_strategy is not None:
-            topology_kwargs["strategy"] = topology_strategy
-        selected = topology(raw, **topology_kwargs)
+        if topology_name == "ttbar1L":
+            selected = reconstruct_ttbar1l(raw, **topology_kwargs)
+        elif topology_name == "ttH":
+            if topology_strategy is not None:
+                topology_kwargs["strategy"] = topology_strategy
+            selected = reconstruct_tth(raw, **topology_kwargs)
+        else:
+            raise ValueError(f"Unsupported topology {topology_name!r}.")
         selected = selected.drop(columns=[column for column in common if column in selected.columns])
         output = pd.concat([raw[common].reset_index(drop=True), selected.reset_index(drop=True)], axis=1)
         if mode == "both":
@@ -262,7 +249,7 @@ def _manifest(
     output: Path,
     rows: int,
     topology: str,
-    task: TaskSpec,
+    task: str,
 ) -> dict:
     configured_source = cfg.dataset.get("source_h5_path")
     source_h5 = (
@@ -283,15 +270,16 @@ def _manifest(
         "source_indices_hash": index_hash,
         "number_of_prediction_rows": int(rows),
         "classification_score_representation": (
-            "HyPER_CLS_LOGIT and HyPER_CLS_PROB" if task.classification_enabled else None
+            "HyPER_CLS_LOGIT and HyPER_CLS_PROB"
+            if task_flags(task)[0] else None
         ),
         "reconstruction_score_representation": (
             "reverse-directed logits averaged per physical pair, then softmax"
-            if task.reconstruction_enabled else None
+            if task_flags(task)[1] else None
         ),
-        "task": task.mode,
+        "task": task,
         "topology": topology,
-        "prediction_product": task.prediction_product,
+        "prediction_product": "classifier" if task == "classification" else "selected",
         "split_cache_path": datamodule.split_cache_path,
         "split_metadata": datamodule.split_metadata,
         "target_encoding": "typed",
@@ -307,13 +295,13 @@ def _rss_mb() -> float:
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
 
 
-@hydra.main(version_base=None, config_path="../configs", config_name="default")
+@hydra.main(version_base=None, config_path="../configs", config_name="ttbar1L_reconstruction")
 def Predict(cfg: DictConfig) -> None:
     print(OmegaConf.to_yaml(cfg))
     topology_name, task = validate_runtime_config(cfg)
+    classification_enabled, _ = task_flags(task)
     checkpoint = resolve_checkpoint(
         cfg.predicting.checkpoint,
-        cfg.predicting.model_directory,
         purpose="Prediction checkpoint",
     )
     output = cfg.predicting.save_as
@@ -344,7 +332,7 @@ def Predict(cfg: DictConfig) -> None:
         predict_split=cfg.predicting.split,
         source_indices_file=cfg.predicting.source_indices_file,
         source_h5_path=cfg.dataset.get("source_h5_path"),
-        require_two_event_classes=task.classification_enabled,
+        require_two_event_classes=classification_enabled,
         seed=int(cfg.general.seed),
     )
     datamodule.setup("predict")
@@ -352,8 +340,6 @@ def Predict(cfg: DictConfig) -> None:
     if model.edge_class_names != datamodule.edge_class_names or model.hyperedge_class_names != datamodule.hyperedge_class_names:
         raise RuntimeError("Checkpoint reconstruction class names disagree with the prediction dataset.")
 
-    if topology_name not in TOPOLOGY_REGISTRY:
-        raise ValueError(f"Unsupported topology {topology_name!r}.")
     maximum = cfg.predicting.max_events
     maximum = None if maximum is None else int(maximum)
     chunk_size = int(cfg.predicting.chunk_size_events)
@@ -364,9 +350,9 @@ def Predict(cfg: DictConfig) -> None:
         nonlocal pending, pending_events, written
         if not pending:
             return
-        raw = _raw_frame(pending, int(cfg.model.hyperedge_order), datamodule.edge_class_names, datamodule.hyperedge_class_names)
+        raw = _raw_frame(pending, datamodule.edge_class_names, datamodule.hyperedge_class_names)
         formatted = _format_output(
-            raw, ("both" if bool(cfg.predicting.get("include_raw", False)) else task.prediction_product), topology_name,
+            raw, ("both" if bool(cfg.predicting.get("include_raw", False)) else ("classifier" if task == "classification" else "selected")), topology_name,
             str(datamodule.resolved_predict_split), str(cfg.dataset.predict_set), written,
             cfg.predicting.get("strategy"),
         )

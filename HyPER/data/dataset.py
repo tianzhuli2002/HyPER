@@ -5,15 +5,12 @@ from os import path as osp
 from itertools import combinations, permutations
 from warnings import warn
 
-import math
 import h5py
-import yaml
 import torch
 import numpy as np
 import awkward as ak
 import numpy.lib.recfunctions as rf
 
-from torch import Tensor
 from torch_geometric.data import Data, Dataset
 
 from .transform import TransformFeatures
@@ -67,7 +64,7 @@ class HyPERDataset(Dataset):
         self.name = name
         self.transform = transform
         self._edge_template_cache: dict[int, torch.Tensor] = {}
-        self._hyperedge_template_cache: dict[tuple[int, int], torch.Tensor] = {}
+        self._hyperedge_template_cache: dict[int, torch.Tensor] = {}
 
         parsed_inputs = self._resolve_graph_config(root=self.root, config=config)
         self.node_input_names = list(parsed_inputs['input']['nodes'].keys())
@@ -82,11 +79,6 @@ class HyPERDataset(Dataset):
             parsed_inputs['input'].get('global_features', []),
             parsed_inputs['input'].get('global_feature_transforms', {}),
             "input.global_feature_transforms",
-        )
-        self.reco_feature_plan = self._resolve_feature_plan(
-            parsed_inputs['input'].get('reco_features', []),
-            parsed_inputs['input'].get('reco_feature_transforms', {}),
-            "input.reco_feature_transforms",
         )
         self.raw_node_feature_names = list(self.node_feature_plan.raw_features)
         self.node_feature_names = list(self.node_feature_plan.resolved_features)
@@ -105,9 +97,7 @@ class HyPERDataset(Dataset):
         self._invalid_truth_label_warning_count = 0
 
         target_cfg = parsed_inputs.get('target', {})
-        self.target_encoding = str(target_cfg.get("encoding", "typed")).strip().lower()
-        if self.target_encoding != "typed":
-            raise ValueError("HyPER supports typed reconstruction targets only.")
+        self.target_encoding = "typed"
 
         edge_target_cfg = target_cfg.get('edge', {}) or {}
         hyperedge_target_cfg = target_cfg.get('hyperedge', {}) or {}
@@ -115,7 +105,16 @@ class HyPERDataset(Dataset):
         self.hyperedge_target_names = list(hyperedge_target_cfg.keys())
         self.edge_targets = [self._normalise_target_group(v) for v in edge_target_cfg.values()]
         self.hyperedge_targets = [self._normalise_target_group(v) for v in hyperedge_target_cfg.values()]
-        self.hyperedge_order = len(self.hyperedge_targets[0][0]) if self.hyperedge_targets and self.hyperedge_targets[0] else 2
+        hyperedge_sizes = {
+            len(target)
+            for group in self.hyperedge_targets
+            for target in group
+        }
+        if hyperedge_sizes != {3}:
+            raise ValueError(
+                "HyPER target.hyperedge must define only three-object physical hyperedges; "
+                f"found sizes={sorted(hyperedge_sizes)}."
+            )
         if "hyperedge_ordered" in target_cfg:
             raise ValueError(
                 "target.hyperedge_ordered is no longer supported; hyperedges are always unordered."
@@ -131,22 +130,15 @@ class HyPERDataset(Dataset):
         # 4-vector setup. The model-facing node feature list may use periodic
         # sin/cos phi inputs, but graph construction still needs an internal phi.
         self._use_raw_EEtaPhiPt = self._has_raw_node_features('e', 'eta', 'phi', 'pt')
-        self._use_EEtaPhiPt = self._has_node_features('e', 'eta', 'phi', 'pt')
         self._use_EEtaSinCosPhiPt = self._has_node_features('e', 'eta', 'sin_phi', 'cos_phi', 'pt')
-        self._use_EPxPyPz = self._has_node_features('e', 'px', 'py', 'pz')
         if self._use_raw_EEtaPhiPt:
             self._phi_source = 'phi'
         elif self._use_EEtaSinCosPhiPt:
             self._phi_source = 'atan2(sin_phi, cos_phi)'
-        elif self._use_EEtaPhiPt:
-            self._phi_source = 'phi'
-        elif self._use_EPxPyPz:
-            self._phi_source = 'px/py'
         else:
             raise ValueError(
-                "Node features must contain one supported 4-vector basis: "
-                "['e', 'eta', 'phi', 'pt'], ['e', 'eta', 'sin_phi', 'cos_phi', 'pt'], "
-                "or ['e', 'px', 'py', 'pz']."
+                "Node features must use the ttbar1L raw (e, eta, phi, pt) schema or "
+                "the ttH (e, eta, sin_phi, cos_phi, pt) schema."
             )
 
         # Edge features
@@ -291,11 +283,11 @@ class HyPERDataset(Dataset):
             node_truth_ids = self._cantor_second(cantor_nodes)
 
             if self.hyperedge_targets:
-                hyperedge_index = self._hyperedge_index_template(n_nodes, self.hyperedge_order)
+                hyperedge_index = self._hyperedge_index_template(n_nodes)
                 cantor_hyperedge_index = (
                     cantor_nodes[hyperedge_index]
                     if hyperedge_index.numel()
-                    else torch.empty((self.hyperedge_order, 0), dtype=torch.long)
+                    else torch.empty((3, 0), dtype=torch.long)
                 )
                 hyperedge_attr_t = self.build_typed_hyperedge_target(cantor_hyperedge_index)
             else:
@@ -365,7 +357,7 @@ class HyPERDataset(Dataset):
         # Hyperedges (if used)
         if self.hyperedge_targets:
             hyperedge_index, cantor_hyperedge_index = self.build_hyperedge_indices(
-                local_node_ids, cantor_node_ids, self.hyperedge_order
+                local_node_ids, cantor_node_ids
             )
             hyperedge_attr_t = self.build_typed_hyperedge_target(cantor_hyperedge_index)
         else:
@@ -432,28 +424,14 @@ class HyPERDataset(Dataset):
         return fields
 
     @staticmethod
-    def _parse_config_file(filename):
-        with open(filename) as stream:
-            try:
-                return yaml.safe_load(stream)
-            except yaml.YAMLError as exc:
-                print(exc)
-
-    @staticmethod
     def _resolve_graph_config(root: str, config: Optional[dict] = None):
-        if config is not None:
-            parsed = deepcopy(config)
-            if 'input' in parsed and 'target' in parsed:
-                return parsed
-            raise ValueError("Embedded HyPER graph config must contain both `input` and `target` sections.")
-
-        config_path = f"{root}/config.yaml"
-        if not osp.exists(config_path):
-            raise FileNotFoundError(
-                "No embedded `input`/`target` config was provided and no external "
-                f"graph config was found at {config_path}."
-            )
-        return HyPERDataset._parse_config_file(config_path)
+        del root
+        if config is None:
+            raise ValueError("HyPER graph construction requires explicit input and target configuration.")
+        parsed = deepcopy(config)
+        if "input" not in parsed or "target" not in parsed:
+            raise ValueError("HyPER graph config must contain both `input` and `target` sections.")
+        return parsed
 
     @staticmethod
     def _normalise_target_group(value) -> List[List[str]]:
@@ -553,12 +531,11 @@ class HyPERDataset(Dataset):
 
     @staticmethod
     def _normalise_feature_builder_name(name: str, config_key: str, feature: str) -> str:
-        normalised = str(name).strip().replace("_", "").lower()
-        if normalised == "sincos":
+        if name == "sincos":
             return "sincos"
         raise ValueError(
             f"Unknown feature-builder transform `{name}` for `{feature}` in `{config_key}`. "
-            "Known feature-builder transforms are: ['sincos', 'sin_cos', 'SinCos']."
+            "The supported transform is exactly 'sincos'."
         )
 
     @staticmethod
@@ -627,11 +604,6 @@ class HyPERDataset(Dataset):
             input_cfg.get("global_feature_transforms", {}),
             "input.global_feature_transforms",
         )
-        reco_plan = cls._resolve_feature_plan(
-            input_cfg.get("reco_features", []),
-            input_cfg.get("reco_feature_transforms", {}),
-            "input.reco_feature_transforms",
-        )
         return {
             "node": {
                 "raw_features": node_plan.raw_features,
@@ -644,12 +616,6 @@ class HyPERDataset(Dataset):
                 "resolved_features": global_plan.resolved_features,
                 "feature_builders": global_plan.builders,
                 "scalar_transforms": list(input_cfg.get("global_transforms", []) or []),
-            },
-            "reco": {
-                "raw_features": reco_plan.raw_features,
-                "resolved_features": reco_plan.resolved_features,
-                "feature_builders": reco_plan.builders,
-                "scalar_transforms": list(input_cfg.get("reco_transforms", []) or []),
             },
         }
 
@@ -796,17 +762,6 @@ class HyPERDataset(Dataset):
             px = pt * cos_phi
             py = pt * sin_phi
             pz = pt * torch.sinh(eta)
-        elif (not self._use_raw_EEtaPhiPt) and self._use_EEtaPhiPt:
-            eta = x_chunk[:, self._node_feature_index['eta']]
-            phi = x_chunk[:, self._node_feature_index['phi']]
-            pt = x_chunk[:, self._node_feature_index['pt']]
-            px = pt * torch.cos(phi)
-            py = pt * torch.sin(phi)
-            pz = pt * torch.sinh(eta)
-        elif not self._use_raw_EEtaPhiPt:
-            px = x_chunk[:, self._node_feature_index['px']]
-            py = x_chunk[:, self._node_feature_index['py']]
-            pz = x_chunk[:, self._node_feature_index['pz']]
 
         # Stack into (N,4): (e, px, py, pz)
         p4 = torch.stack([e_col, px, py, pz], dim=1)
@@ -1064,29 +1019,28 @@ class HyPERDataset(Dataset):
         return template
 
 
-    def _hyperedge_index_template(self, n_nodes: int, order: int) -> torch.Tensor:
+    def _hyperedge_index_template(self, n_nodes: int) -> torch.Tensor:
         n_nodes = int(n_nodes)
-        order = int(order)
-        key = (n_nodes, order)
-        cached = self._hyperedge_template_cache.get(key)
+        cached = self._hyperedge_template_cache.get(n_nodes)
         if cached is not None:
             return cached
-        if n_nodes < order or order <= 0:
-            template = torch.empty((order, 0), dtype=torch.long)
+        if n_nodes < 3:
+            template = torch.empty((3, 0), dtype=torch.long)
         else:
-            template = torch.tensor(list(combinations(range(n_nodes), order)), dtype=torch.long).t().contiguous()
-        self._hyperedge_template_cache[key] = template
+            template = torch.tensor(list(combinations(range(n_nodes), 3)), dtype=torch.long).t().contiguous()
+        self._hyperedge_template_cache[n_nodes] = template
         return template
 
-    def build_hyperedge_indices(self, local_node_ids_chunk: ak.Array, cantor_node_ids_chunk: ak.Array,
-                                hyperedge_cardinality: int) -> Tuple[torch.Tensor, torch.Tensor]:
-        hyperedge_node_index_combinations = ak.combinations(local_node_ids_chunk, hyperedge_cardinality)
+    def build_hyperedge_indices(
+        self, local_node_ids_chunk: ak.Array, cantor_node_ids_chunk: ak.Array
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        hyperedge_node_index_combinations = ak.combinations(local_node_ids_chunk, 3)
         hyperedge_index_chunk = self._map_nested_awkward_to_torch(hyperedge_node_index_combinations)
 
         if cantor_node_ids_chunk is None:
-            cantor_hyperedge_index_chunk = torch.empty((hyperedge_cardinality, 0), dtype=torch.long)
+            cantor_hyperedge_index_chunk = torch.empty((3, 0), dtype=torch.long)
         else:
-            hyperedge_cantor_index_combinations = ak.combinations(cantor_node_ids_chunk, hyperedge_cardinality)
+            hyperedge_cantor_index_combinations = ak.combinations(cantor_node_ids_chunk, 3)
             cantor_hyperedge_index_chunk = self._map_nested_awkward_to_torch(hyperedge_cantor_index_combinations)
 
         return hyperedge_index_chunk, cantor_hyperedge_index_chunk
