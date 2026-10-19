@@ -33,6 +33,8 @@ class HyPERDataModule(LightningDataModule):
         self,
         root: str,
         train_set: Optional[str] = None,
+        val_set: Optional[str] = None,
+        mode: str = "random_split",
         predict_set: Optional[str] = None,
         batch_size: int = 128,
         drop_last: bool = True,
@@ -60,6 +62,17 @@ class HyPERDataModule(LightningDataModule):
         
         self.root = root
         self.train_set = train_set
+        self.val_set = val_set
+        self.mode = mode
+        if self.mode not in {"random_split", "predefined_datasets"}:
+            raise ValueError(f"Unsupported dataset.mode: {self.mode!r}")
+        if self.mode == "predefined_datasets":
+            if not self.train_set or not self.val_set:
+                raise ValueError("predefined_datasets requires train_set and val_set.")
+            if self.train_set == self.val_set:
+                raise ValueError("Training and validation dataset names must differ.")
+            if tuning_mode:
+                raise ValueError("predefined_datasets is not supported in tuning mode.")
         self.predict_set = predict_set
         self.batch_size = batch_size
         self.num_workers = num_workers
@@ -74,11 +87,14 @@ class HyPERDataModule(LightningDataModule):
             raise ValueError("dataset.prefetch_factor must be positive.")
         self.graph_config = deepcopy(graph_config) if graph_config is not None else None
         self.split_config = deepcopy(split_config) if split_config is not None else {}
-        if predict_split is not None and predict_split not in {"train", "val", "test"}:
+        if self.mode == "random_split" and predict_split is not None and predict_split not in {"train", "val", "test"}:
             raise ValueError("predicting.split must be null, train, val, or test.")
-        self.predict_split = predict_split
-        self.source_indices_file = source_indices_file
-        self.source_h5_path = source_h5_path
+        # Split-only prediction settings are ignored in predefined_datasets mode.
+        self.predict_split = predict_split if self.mode == "random_split" else None
+        self.source_indices_file = source_indices_file if self.mode == "random_split" else None
+        self.source_h5_path = (
+            source_h5_path if self.mode == "random_split" else None
+        )
         self.require_two_event_classes = bool(require_two_event_classes)
         self.tuning_mode = bool(tuning_mode)
         self.tuning_train_indices_file = tuning_train_indices_file
@@ -124,8 +140,7 @@ class HyPERDataModule(LightningDataModule):
         self.setup_timings = {}
 
     def _split_enabled(self) -> bool:
-        # Persistent train/validation/test splits are the only supported path.
-        return bool(self.split_config)
+        return self.mode == "random_split"
 
     def _dataset(self, name: str, training: bool):
         if name is None or not str(name).strip():
@@ -300,6 +315,28 @@ class HyPERDataModule(LightningDataModule):
             print(f"  {name}: {split_counts.get(name, 0)} {self._format_counts(label_counts.get(name, {}))}")
         print("================================")
 
+    def _setup_predefined_datasets(self, stage: str | None):
+        """Use distinct on-disk datasets without a random event split."""
+        if stage == "test":
+            raise ValueError(
+                "predefined_datasets has no dedicated test dataset; "
+                "use prediction on predict_set instead."
+            )
+        self.train_data = None
+        self.val_data = None
+        self.test_data = None
+        self.split_metadata = None
+        self.split_indices = None
+        self.split_cache_path = None
+        if stage in {None, "fit"}:
+            self.train_data = self._make_indexed_full_dataset(
+                self._dataset(self.train_set, training=True), split_name="train"
+            )
+        if stage in {None, "fit", "validate"}:
+            self.val_data = self._make_indexed_full_dataset(
+                self._dataset(self.val_set, training=False), split_name="val"
+            )
+
     def _setup_explicit_split(self, stage: str | None):
         if self.train_set is None or str(self.train_set).strip() == "":
             raise ValueError("A persistent dataset split requires dataset.train_set.")
@@ -421,14 +458,10 @@ class HyPERDataModule(LightningDataModule):
         if stage not in {None, "fit", "validate", "test", "predict"}:
             raise ValueError(f"Unsupported Lightning setup stage: {stage!r}")
         setup_t0 = time.perf_counter()
-        if self._split_enabled():
+        if self.mode == "random_split":
             self._setup_explicit_split(stage)
-
-        elif self.train_set is not None:
-            raise ValueError(
-                "HyPER requires a persistent dataset.split configuration; "
-                "separate ad-hoc train/validation files are no longer supported."
-            )
+        else:
+            self._setup_predefined_datasets(stage)
 
         prediction_requested = stage in {None, "predict"}
         if self.tuning_mode:
@@ -466,7 +499,11 @@ class HyPERDataModule(LightningDataModule):
             "validate": (self.val_data,),
             "test": (self.test_data,),
             "predict": (self.predict_data,),
-            None: (self.train_data, self.val_data, self.test_data, self.predict_data),
+            None: (
+                (self.train_data, self.val_data, self.test_data, self.predict_data)
+                if self.mode == "random_split"
+                else (self.train_data, self.val_data, self.predict_data)
+            ),
         }[stage]
         if any(dataset is None for dataset in required):
             raise RuntimeError(f"Dataset initialisation is incomplete for stage {stage!r}.")
@@ -488,6 +525,7 @@ class HyPERDataModule(LightningDataModule):
             table.add_row("Prefetch factor", str(self.prefetch_factor))
             table.add_row("Pin memory", str(self.pin_memory))
             table.add_row("Dataset source", "validated on-disk graph database")
+            table.add_row("Dataset mode", self.mode)
             if self._split_enabled():
                 table.add_row("Split cache", str(self.split_cache_path))
                 table.add_row("Predict split", str(self.predict_split))
@@ -496,7 +534,7 @@ class HyPERDataModule(LightningDataModule):
                 table.add_row("Training set", str(self.train_set))
                 table.add_row("Training samples", str(len(self.train_data)))
             if self.val_data is not None:
-                table.add_row("Validation set", "persistent validation split")
+                table.add_row("Validation set", "persistent validation split" if self._split_enabled() else str(self.val_set))
                 table.add_row("Validation samples", str(len(self.val_data)))
             if self.test_data is not None:
                 table.add_row("Test samples", str(len(self.test_data)))

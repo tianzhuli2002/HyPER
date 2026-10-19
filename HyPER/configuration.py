@@ -7,14 +7,15 @@ from typing import Any
 from omegaconf import DictConfig, OmegaConf
 
 
-CANONICAL_TOPOLOGIES = ("ttbar1L", "ttH")
+CANONICAL_TOPOLOGIES = ("ttbar1L", "ttH", "HHbbll")
 CANONICAL_TASKS = ("reconstruction", "classification", "joint")
+DATASET_MODES = ("random_split", "predefined_datasets")
 
 _SECTION_KEYS = {
     "general": {"seed"},
     "dataset": {
-        "root", "source_h5_path", "train_set", "predict_set", "batch_size",
-        "drop_last", "num_workers", "pin_memory", "persistent_workers",
+        "root", "source_h5_path", "mode", "train_set", "val_set", "predict_set",
+        "batch_size", "drop_last", "num_workers", "pin_memory", "persistent_workers",
         "prefetch_factor", "split",
     },
     "model": {
@@ -48,6 +49,20 @@ _SECTION_KEYS = {
 }
 
 
+def _choice(value: Any, *, name: str, allowed: tuple[str, ...]) -> str:
+    if not isinstance(value, str) or value not in allowed:
+        choices = ", ".join(allowed)
+        raise ValueError(f"{name} must be exactly one of: {choices}; got {value!r}.")
+    return value
+
+
+def configured_dataset_mode(cfg: DictConfig) -> str:
+    return _choice(
+        OmegaConf.select(cfg, "dataset.mode", default="random_split"),
+        name="dataset.mode", allowed=DATASET_MODES,
+    )
+
+
 def _validate_schema(cfg: DictConfig) -> None:
     allowed_top = {"topology", "task", "loss", "tuning", "tuning_ancestry", *_SECTION_KEYS}
     unexpected = set(cfg) - allowed_top
@@ -60,29 +75,38 @@ def _validate_schema(cfg: DictConfig) -> None:
         unknown = set(value) - allowed
         if unknown:
             raise ValueError(f"Unsupported {section} configuration keys: {sorted(unknown)}.")
-    split = cfg.dataset.split
-    allowed_split = {
-        "train_fraction", "val_fraction", "test_fraction", "stratify", "seed",
-        "cache_path", "require_existing",
-    }
-    unknown_split = set(split) - allowed_split
-    if unknown_split:
-        raise ValueError(f"Unsupported dataset.split keys: {sorted(unknown_split)}.")
-    for path in (
+
+    mode = configured_dataset_mode(cfg)
+    if mode == "random_split":
+        split = OmegaConf.select(cfg, "dataset.split", default=None)
+        if not isinstance(split, DictConfig):
+            raise ValueError("dataset.mode=random_split requires dataset.split mapping.")
+        allowed_split = {
+            "train_fraction", "val_fraction", "test_fraction", "stratify", "seed",
+            "cache_path", "require_existing",
+        }
+        unknown_split = set(split) - allowed_split
+        if unknown_split:
+            raise ValueError(f"Unsupported dataset.split keys: {sorted(unknown_split)}.")
+        if not OmegaConf.select(cfg, "dataset.train_set", default=None):
+            raise ValueError("random_split requires dataset.train_set.")
+    else:
+        for name in ("train_set", "val_set"):
+            if not OmegaConf.select(cfg, f"dataset.{name}", default=None):
+                raise ValueError(f"predefined_datasets requires dataset.{name}.")
+        if cfg.dataset.train_set == cfg.dataset.val_set:
+            raise ValueError("Training and validation dataset names must differ.")
+
+    bool_paths = [
         "dataset.drop_last", "dataset.pin_memory", "dataset.persistent_workers",
-        "dataset.split.stratify", "dataset.split.require_existing",
         "early_stopping.enabled", "predicting.overwrite", "predicting.include_raw",
-    ):
+    ]
+    if mode == "random_split":
+        bool_paths += ["dataset.split.stratify", "dataset.split.require_existing"]
+    for path in bool_paths:
         value = OmegaConf.select(cfg, path)
         if type(value) is not bool:
             raise TypeError(f"{path} must be a YAML boolean, got {value!r}.")
-
-
-def _choice(value: Any, *, name: str, allowed: tuple[str, ...]) -> str:
-    if not isinstance(value, str) or value not in allowed:
-        choices = ", ".join(allowed)
-        raise ValueError(f"{name} must be exactly one of: {choices}; got {value!r}.")
-    return value
 
 
 def canonical_topology(value: Any) -> str:
@@ -98,8 +122,7 @@ def configured_task(cfg: DictConfig) -> str:
     """Validate the scalar task field used by every standalone config."""
     return _choice(
         OmegaConf.select(cfg, "task", default=None),
-        name="task",
-        allowed=CANONICAL_TASKS,
+        name="task", allowed=CANONICAL_TASKS,
     )
 
 
@@ -157,8 +180,9 @@ def validate_runtime_config(cfg: DictConfig) -> tuple[str, str]:
     _validate_schema(cfg)
     topology = configured_topology(cfg)
     task = configured_task(cfg)
-    prediction_split = OmegaConf.select(cfg, "predicting.split", default=None)
-    if prediction_split is not None:
-        _choice(prediction_split, name="predicting.split", allowed=("train", "val", "test"))
+    if configured_dataset_mode(cfg) == "random_split":
+        prediction_split = OmegaConf.select(cfg, "predicting.split", default=None)
+        if prediction_split is not None:
+            _choice(prediction_split, name="predicting.split", allowed=("train", "val", "test"))
     validate_task_losses(cfg, task)
     return topology, task

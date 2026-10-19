@@ -68,15 +68,18 @@ def run_training(cfg: DictConfig, extra_callbacks=None, logger_name="", return_m
     exploratory_tuning = tuning_enabled and not bool(tuning_cfg.get("checkpointing", False))
     performance_cfg = cfg.get("performance", {})
     validation_diagnostics_cfg = cfg.get("validation_diagnostics", {})
+    dataset_mode = cfg.dataset.get("mode", "random_split")
     validation_subset_path = (
         tuning_cfg.get("validation_indices_file")
         if tuning_enabled
-        else cfg.dataset.split.get("cache_path")
+        else cfg.dataset.split.get("cache_path") if dataset_mode == "random_split" else None
     )
 
     datamodule = HyPERDataModule(
         root=str(cfg.dataset.root),
         train_set=str(cfg.dataset.train_set),
+        val_set=cfg.dataset.get("val_set"),
+        mode=dataset_mode,
         predict_set=str(cfg.dataset.predict_set),
         batch_size=int(cfg.dataset.batch_size),
         drop_last=bool(cfg.dataset.drop_last),
@@ -85,10 +88,10 @@ def run_training(cfg: DictConfig, extra_callbacks=None, logger_name="", return_m
         persistent_workers=bool(cfg.dataset.persistent_workers),
         prefetch_factor=int(cfg.dataset.prefetch_factor),
         graph_config=graph_config(cfg),
-        split_config=plain(cfg.dataset.split),
+        split_config=plain(cfg.dataset.split) if dataset_mode == "random_split" else None,
         predict_split=cfg.predicting.split,
         source_indices_file=cfg.predicting.source_indices_file,
-        source_h5_path=cfg.dataset.get("source_h5_path"),
+        source_h5_path=cfg.dataset.get("source_h5_path") if dataset_mode == "random_split" else None,
         require_two_event_classes=classification_enabled,
         tuning_mode=tuning_enabled,
         tuning_train_indices_file=tuning_cfg.get("train_indices_file"),

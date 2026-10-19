@@ -194,7 +194,7 @@ class HyPERDataset(Dataset):
             )
 
         # HDF5 path (do NOT keep a global open handle - open per-worker)
-        self._h5_path = osp.join(root, "raw", f"{name}.h5")
+        self._h5_path = osp.join(root, f"{name}.h5")
 
         # Get number of events by opening/closing briefly (safe at init)
         with h5py.File(self._h5_path, 'r') as _f:
