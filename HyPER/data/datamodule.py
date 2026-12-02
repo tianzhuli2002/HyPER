@@ -7,7 +7,8 @@ from typing import Optional
 
 from lightning import LightningDataModule
 from torch.utils.data import Dataset
-from torch_geometric.loader import DataLoader
+from torch.utils.data import DataLoader
+from torch_geometric.data import Batch
 
 from .dataset import HyPERDataset
 from .preprocessed import HyPEROnDiskDataset
@@ -17,6 +18,13 @@ from .splits import (
     load_canonical_train_val_only,
 )
 
+
+
+
+def collate_prebatched_graphs(batch):
+    if not isinstance(batch, Batch):
+        raise TypeError(f"Expected prebatched PyG Batch, got {type(batch)}")
+    return batch
 
 def seed_worker(worker_id: int) -> None:
     """Seed NumPy and Python from PyTorch's worker-aware seed."""
@@ -592,48 +600,31 @@ class HyPERDataModule(LightningDataModule):
             )
         return keys
 
-    def train_dataloader(self):
-        """Return a shuffled training loader with only task-required fields."""
+    def _make_loader(self, dataset, shuffle, drop_last, exclude_keys=()):
+        from functools import partial
         return DataLoader(
-            self.train_data,
-            drop_last=self.drop_last,
-            shuffle=True,
-            exclude_keys=self._training_exclude_keys(),
+            dataset,
+            drop_last=drop_last,
+            shuffle=shuffle,
+            collate_fn=partial(collate_prebatched_graphs),
             **self._loader_common(),
         )
+
+    def train_dataloader(self):
+        return self._make_loader(self.train_data, shuffle=True, drop_last=self.drop_last)
 
     def val_dataloader(self):
-        """Return a deterministic validation loader with training-only fields."""
-        return DataLoader(
-            self.val_data,
-            drop_last=False,
-            shuffle=False,
-            exclude_keys=self._training_exclude_keys(),
-            **self._loader_common(),
-        )
+        return self._make_loader(self.val_data, shuffle=True, drop_last=False)
 
     def test_dataloader(self):
-        """Return held-out loss-evaluation data without prediction-only metadata."""
         if self.tuning_mode:
             raise RuntimeError("The test dataloader is disabled in tuning mode.")
-        return DataLoader(
-            self.test_data,
-            drop_last=False,
-            shuffle=False,
-            exclude_keys=self._training_exclude_keys(),
-            **self._loader_common(),
-        )
+        return self._make_loader(self.test_data, shuffle=False, drop_last=False)
 
     def predict_dataloader(self):
-        """Return prediction data with complete provenance and output metadata."""
         if self.tuning_mode:
             raise RuntimeError("The prediction dataloader is disabled in tuning mode.")
-        return DataLoader(
-            self.predict_data,
-            drop_last=False,
-            shuffle=False,
-            **self._loader_common(),
-        )
+        return self._make_loader(self.predict_data, shuffle=False, drop_last=False)
 
 
 class SourceIndexSubset(Dataset):
@@ -684,26 +675,17 @@ class SourceIndexSubset(Dataset):
     def __getitems__(self, indices):
         raw = np.asarray(indices)
         if raw.ndim != 1 or not np.issubdtype(raw.dtype, np.integer):
-            raise TypeError("Batched subset indices must be a one-dimensional integer sequence.")
+            raise TypeError("Batched subset indices must be one-dimensional integers")
         local = raw.astype(np.int64, copy=False)
         if np.any(local < 0) or np.any(local >= len(self)):
-            invalid = local[(local < 0) | (local >= len(self))]
-            raise IndexError(
-                f"Batched subset indices lie outside [0, {len(self)}): {invalid[:10].tolist()}."
-            )
+            raise IndexError("Subset index outside range")
         source = self.indices[local]
-        if hasattr(self.dataset, "__getitems__"):
-            graphs = self.dataset.__getitems__(source.tolist())
-        else:
-            graphs = [self.dataset[int(index)] for index in source]
-        if len(graphs) != len(source):
-            raise RuntimeError(
-                f"Batched dataset read returned {len(graphs)} graphs for {len(source)} indices."
-            )
+        batch = self.dataset.__getitems__(source.tolist())
         if self.verify_source_identity_per_event:
-            for graph, source_index in zip(graphs, source):
-                self._verify(graph, int(source_index))
-        return graphs
+            actual = batch.source_event_index.reshape(-1).cpu().numpy()
+            if not np.array_equal(actual, source):
+                raise RuntimeError("Batched source event identity mismatch")
+        return batch
 
     def validate_source_identity(self, sample_count: int = 32) -> None:
         count = min(max(0, int(sample_count)), len(self))
@@ -743,26 +725,16 @@ class SourceIndexDataset(Dataset):
     def __getitems__(self, indices):
         raw = np.asarray(indices)
         if raw.ndim != 1 or not np.issubdtype(raw.dtype, np.integer):
-            raise TypeError("Batched dataset indices must be a one-dimensional integer sequence.")
-        source_array = raw.astype(np.int64, copy=False)
-        if np.any(source_array < 0) or np.any(source_array >= len(self)):
-            invalid = source_array[(source_array < 0) | (source_array >= len(self))]
-            raise IndexError(
-                f"Batched dataset indices lie outside [0, {len(self)}): {invalid[:10].tolist()}."
-            )
-        source = source_array.tolist()
-        if hasattr(self.dataset, "__getitems__"):
-            graphs = self.dataset.__getitems__(source)
-        else:
-            graphs = [self.dataset[index] for index in source]
-        if len(graphs) != len(source):
-            raise RuntimeError(
-                f"Batched dataset read returned {len(graphs)} graphs for {len(source)} indices."
-            )
+            raise TypeError("Batched source indices must be one-dimensional integers")
+        source = raw.astype(np.int64, copy=False)
+        if np.any(source < 0) or np.any(source >= len(self)):
+            raise IndexError("Source index outside range")
+        batch = self.dataset.__getitems__(source.tolist())
         if self.verify_source_identity_per_event:
-            for graph, source_index in zip(graphs, source):
-                SourceIndexSubset._verify(graph, source_index)
-        return graphs
+            actual = batch.source_event_index.reshape(-1).cpu().numpy()
+            if not np.array_equal(actual, source):
+                raise RuntimeError("Batched source event identity mismatch")
+        return batch
 
     def validate_source_identity(self, sample_count: int = 32) -> None:
         count = min(max(0, int(sample_count)), len(self))

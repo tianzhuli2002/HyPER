@@ -177,6 +177,9 @@ def run_training(cfg: DictConfig, extra_callbacks=None, logger_name="", return_m
         trainer_kwargs["max_steps"] = int(cfg.trainer.max_steps)
     trainer = pl.Trainer(**trainer_kwargs)
 
+    if trainer.logger is not None:
+        print(f"[HyPER] Training log version: version_{trainer.logger.version}", flush=True)
+
     resume = cfg.training.resume_from_checkpoint
     if resume is not None and str(resume).strip():
         resume = str(Path(str(resume)).expanduser().resolve())
