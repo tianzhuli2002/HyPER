@@ -199,9 +199,23 @@ def classification_losses(
     loss = F.binary_cross_entropy_with_logits(logits, target)
     if not torch.isfinite(loss):
         raise FloatingPointError("Classification loss contains NaN or infinity.")
-    signal = (target == 1).sum()
-    background = (target == 0).sum()
-    return loss, signal, background
+    signal = target.sum()
+    background = target.numel() - signal
+
+    if signal.item() == 0 or background.item() == 0:
+        raise RuntimeError("Balanced BCE requires both classes in every batch.")
+
+    loss = F.binary_cross_entropy_with_logits(
+        logits,
+        target,
+        pos_weight=background / signal,
+        reduction="sum",
+    ) / (2.0 * background)
+
+    if not torch.isfinite(loss):
+        raise FloatingPointError("Classification loss contains NaN or infinity.")
+
+    return loss, signal.to(torch.long), background.to(torch.long)
 
 
 def additive_total_loss(
