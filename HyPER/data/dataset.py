@@ -687,6 +687,18 @@ class HyPERDataset(Dataset):
         for name, uid in self.input_id.items():
             arr = input_h5[name][start:end]
             raw_np = self._structured_raw_feature_array(arr, self.raw_node_feature_names, name)
+
+            # Undefined object-specific features are not padding.
+            neutral_feature = {
+                "JET": "charge",
+                "LEPTON": "btag",
+            }.get(name)
+
+            if neutral_feature in self.raw_node_feature_names:
+                column = self.raw_node_feature_names.index(neutral_feature)
+                values = raw_np[..., column]
+                values[np.isnan(values)] = 0.0
+
             model_np = self._apply_feature_plan(raw_np, self.node_feature_plan)
             raw_t = torch.tensor(raw_np, dtype=torch.float32)
             model_t = torch.tensor(model_np, dtype=torch.float32)
@@ -832,8 +844,10 @@ class HyPERDataset(Dataset):
                 ignored_mask=ignored_padded_truth,
             )
 
-        selected_truth_mask = valid_truth_mask & valid_input_mask
-        k2 = truthlabels[selected_truth_mask]
+        # Preserve one truth ID per valid input node.
+        # Missing truth information corresponds to an unmatched node.
+        k2 = truthlabels[valid_input_mask]
+        k2 = torch.where(torch.isnan(k2), torch.zeros_like(k2), k2)
 
         if k1.numel() != k2.numel():
             raise RuntimeError(
@@ -858,8 +872,17 @@ class HyPERDataset(Dataset):
         for obj in self.input_id.keys():
             arr = inputs[obj][start:end]
             obj_mask = np.ones(arr.shape, dtype=bool)
+            neutral_feature = {
+                "JET": "charge",
+                "LEPTON": "btag",
+            }.get(obj)
+
             for field in self.raw_node_feature_names:
-                obj_mask &= np.isfinite(arr[field])
+                values = arr[field]
+                valid = np.isfinite(values)
+                if field == neutral_feature:
+                    valid |= np.isnan(values)
+                obj_mask &= valid
             masks.append(obj_mask)
         return np.concatenate(masks, axis=1)
 

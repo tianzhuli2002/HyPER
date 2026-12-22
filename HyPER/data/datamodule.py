@@ -15,7 +15,6 @@ from .preprocessed import HyPEROnDiskDataset
 from .splits import (
     build_or_load_train_val_test_split,
     decode_classification_labels,
-    load_canonical_train_val_only,
 )
 
 
@@ -57,13 +56,12 @@ class HyPERDataModule(LightningDataModule):
         source_h5_path: Optional[str] = None,
         require_two_event_classes: bool = False,
         tuning_mode: bool = False,
-        tuning_train_indices_file: Optional[str] = None,
-        tuning_val_indices_file: Optional[str] = None,
         seed: int = 42,
         classification_enabled: bool = True,
         reconstruction_enabled: bool = True,
         verify_source_identity_per_event: bool = False,
         source_identity_setup_samples: int = 32,
+        validation_batch_size: Optional[int] = None,
     ):
         super().__init__()
         self.save_hyperparameters()
@@ -79,10 +77,14 @@ class HyPERDataModule(LightningDataModule):
                 raise ValueError("predefined_datasets requires train_set and val_set.")
             if self.train_set == self.val_set:
                 raise ValueError("Training and validation dataset names must differ.")
-            if tuning_mode:
-                raise ValueError("predefined_datasets is not supported in tuning mode.")
         self.predict_set = predict_set
         self.batch_size = batch_size
+        self.validation_batch_size = (
+            batch_size if validation_batch_size is None
+            else int(validation_batch_size)
+        )
+        if self.validation_batch_size <= 0:
+            raise ValueError("Validation batch size must be positive.")
         self.num_workers = num_workers
         self.pin_memory = pin_memory
         self.drop_last = drop_last
@@ -105,8 +107,6 @@ class HyPERDataModule(LightningDataModule):
         )
         self.require_two_event_classes = bool(require_two_event_classes)
         self.tuning_mode = bool(tuning_mode)
-        self.tuning_train_indices_file = tuning_train_indices_file
-        self.tuning_val_indices_file = tuning_val_indices_file
         self.classification_enabled = bool(classification_enabled)
         self.reconstruction_enabled = bool(reconstruction_enabled)
         if not self.classification_enabled and not self.reconstruction_enabled:
@@ -349,69 +349,23 @@ class HyPERDataModule(LightningDataModule):
         if self.train_set is None or str(self.train_set).strip() == "":
             raise ValueError("A persistent dataset split requires dataset.train_set.")
 
-        if self.tuning_mode:
-            cache_path = self.split_config.get("cache_path")
-            if not cache_path:
-                raise ValueError("Tuning requires an explicit existing canonical split cache path.")
-            split_result = load_canonical_train_val_only(
-                cache_path,
-                source_h5_path=self.source_h5_path,
-            )
-        else:
-            split_result = build_or_load_train_val_test_split(
-                root=self.root,
-                name=self.train_set,
-                train_fraction=self.split_config.get("train_fraction", 0.8),
-                val_fraction=self.split_config.get("val_fraction", 0.1),
-                test_fraction=self.split_config.get("test_fraction", 0.1),
-                stratify=self.split_config.get("stratify", True),
-                seed=int(self.split_config.get("seed", 42)),
-                cache_path=self.split_config.get("cache_path", None),
-                require_existing=self.split_config.get("require_existing", False),
-                source_h5_path=self.source_h5_path,
-            )
+        split_result = build_or_load_train_val_test_split(
+            root=self.root,
+            name=self.train_set,
+            train_fraction=self.split_config.get("train_fraction", 0.8),
+            val_fraction=self.split_config.get("val_fraction", 0.1),
+            test_fraction=self.split_config.get("test_fraction", 0.1),
+            stratify=self.split_config.get("stratify", True),
+            seed=int(self.split_config.get("seed", 42)),
+            cache_path=self.split_config.get("cache_path", None),
+            require_existing=self.split_config.get("require_existing", False),
+            source_h5_path=self.source_h5_path,
+        )
         self.split_metadata = split_result["metadata"]
         self.split_indices = split_result["indices"]
         self.split_cache_path = split_result["cache_path"]
         self._log_split_summary(split_result)
 
-        if self.tuning_mode:
-            if not self.tuning_train_indices_file or not self.tuning_val_indices_file:
-                raise ValueError("Tuning requires persisted train and validation subset index files.")
-            canonical = split_result["indices"]
-            selected = {}
-            for name, filename in (
-                ("train", self.tuning_train_indices_file),
-                ("val", self.tuning_val_indices_file),
-            ):
-                values = self._load_source_indices(filename, int(self.split_metadata["n_events"]))
-                allowed = set(canonical[name].tolist())
-                outside = [int(value) for value in values if int(value) not in allowed]
-                if outside:
-                    raise ValueError(
-                        f"Tuning {name} subset contains indices outside canonical {name}: {outside[:10]}."
-                    )
-                selected[name] = values
-            split_result = {**split_result, "indices": selected}
-            self.split_indices = selected
-            if self.require_two_event_classes:
-                import h5py
-                with h5py.File(self.source_h5_path, "r") as handle:
-                    label_ds = handle["LABELS/GLOBAL"]
-                    failures = {}
-                    for name, values in selected.items():
-                        ordered = np.sort(values)
-                        labels = decode_classification_labels(
-                            np.asarray(label_ds[ordered]), source_h5_path=self.source_h5_path
-                        )
-                        unique = set(np.unique(labels).astype(int).tolist())
-                        if unique != {0, 1}:
-                            failures[name] = sorted(unique)
-                if failures:
-                    raise ValueError(
-                        "Classification tuning requires both explicit event classes in each "
-                        f"persisted tuning subset; failures={failures}."
-                    )
 
         if self.require_two_event_classes:
             split_label_counts = self.split_metadata.get("split_label_counts", {})
@@ -432,7 +386,7 @@ class HyPERDataModule(LightningDataModule):
         indices = split_result["indices"]
         needs_train = stage in {None, "fit"}
         needs_val = stage in {None, "fit", "validate"}
-        needs_test = not self.tuning_mode and stage in {None, "test"}
+        needs_test = stage in {None, "test"}
 
         self.train_data = (
             self._make_indexed_subset(full_data, indices["train"], "train")
@@ -465,6 +419,9 @@ class HyPERDataModule(LightningDataModule):
         """Initialise only the datasets required by the Lightning stage."""
         if stage not in {None, "fit", "validate", "test", "predict"}:
             raise ValueError(f"Unsupported Lightning setup stage: {stage!r}")
+        if self.tuning_mode and stage in {"test", "predict"}:
+            raise ValueError("Test and prediction are disabled during tuning.")
+
         setup_t0 = time.perf_counter()
         if self.mode == "random_split":
             self._setup_explicit_split(stage)
@@ -513,6 +470,9 @@ class HyPERDataModule(LightningDataModule):
                 else (self.train_data, self.val_data, self.predict_data)
             ),
         }[stage]
+        if self.tuning_mode and stage is None:
+            required = (self.train_data, self.val_data)
+
         if any(dataset is None for dataset in required):
             raise RuntimeError(f"Dataset initialisation is incomplete for stage {stage!r}.")
         self.setup_timings["setup_total_s"] = time.perf_counter() - setup_t0
@@ -566,9 +526,9 @@ class HyPERDataModule(LightningDataModule):
             print(f"  Batch size: {self.batch_size}")
             print(f"  Num workers: {self.num_workers}")
 
-    def _loader_common(self) -> dict:
+    def _loader_common(self, batch_size=None) -> dict:
         kwargs = {
-            "batch_size": self.batch_size,
+            "batch_size": self.batch_size if batch_size is None else batch_size,
             "pin_memory": self.pin_memory,
             "num_workers": self.num_workers,
             "persistent_workers": self.persistent_workers if self.num_workers > 0 else False,
@@ -600,21 +560,26 @@ class HyPERDataModule(LightningDataModule):
             )
         return keys
 
-    def _make_loader(self, dataset, shuffle, drop_last, exclude_keys=()):
+    def _make_loader(self, dataset, shuffle, drop_last, exclude_keys=(), batch_size=None):
         from functools import partial
         return DataLoader(
             dataset,
             drop_last=drop_last,
             shuffle=shuffle,
             collate_fn=partial(collate_prebatched_graphs),
-            **self._loader_common(),
+            **self._loader_common(batch_size=batch_size),
         )
 
     def train_dataloader(self):
         return self._make_loader(self.train_data, shuffle=True, drop_last=self.drop_last)
 
     def val_dataloader(self):
-        return self._make_loader(self.val_data, shuffle=True, drop_last=False)
+        return self._make_loader(
+            self.val_data,
+            shuffle=True,
+            drop_last=False,
+            batch_size=self.validation_batch_size,
+        )
 
     def test_dataloader(self):
         if self.tuning_mode:

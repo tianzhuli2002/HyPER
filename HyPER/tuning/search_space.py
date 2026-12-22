@@ -46,7 +46,7 @@ def validate_search_space(config: DictConfig | Mapping, search_space: Mapping) -
         if unknown:
             raise ValueError(f"Unknown search-space keys for {path}: {sorted(unknown)}")
         kind = str(raw_spec.get("type", "")).lower()
-        if kind not in {"float", "int", "categorical"}:
+        if kind not in {"float", "int", "categorical", "power_of_two"}:
             raise ValueError(f"Unknown parameter type {kind!r} for {path}.")
         if isinstance(current, bool):
             raise TypeError(f"Boolean config field {path} cannot be tuned as a numeric parameter.")
@@ -78,7 +78,7 @@ def validate_search_space(config: DictConfig | Mapping, search_space: Mapping) -
                 raise ValueError(f"Parameter {path} requires a positive step.")
             if bool(raw_spec.get("log", False)) and raw_spec.get("step") is not None:
                 raise ValueError(f"Optuna does not support log and step together for {path}.")
-            if kind == "int" and not isinstance(current, int):
+            if kind in {"int", "power_of_two"} and not isinstance(current, int):
                 raise TypeError(f"Integer parameter {path} targets non-integer field {type(current).__name__}.")
             if kind == "float" and not isinstance(current, (int, float)):
                 raise TypeError(f"Float parameter {path} targets non-numeric field {type(current).__name__}.")
@@ -101,6 +101,13 @@ def sample_and_apply(trial, config: DictConfig | Mapping, search_space: Mapping)
             if spec.get("step") is not None:
                 kwargs["step"] = int(spec["step"])
             value = trial.suggest_int(path, int(spec["low"]), int(spec["high"]), **kwargs)
+        elif kind == "power_of_two":
+            exponent = trial.suggest_int(
+                path + "_exp",
+                int(spec["low"]),
+                int(spec["high"]),
+            )
+            value = 2 ** exponent
         else:
             value = trial.suggest_categorical(path, list(spec["values"]))
         parent, key, _ = _target(plain, path)

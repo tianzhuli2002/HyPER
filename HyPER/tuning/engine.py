@@ -22,22 +22,12 @@ from omegaconf import OmegaConf
 from HyPER.config_loader import compose_runtime_config
 from HyPER.configuration import configured_topology
 from HyPER.train import run_training, setup_torch_runtime
-from .coefficients import ALPHA_GRID, BETA_GRID, loss_coefficients
-from .configuration import configure_tuning_data_isolation
+from .coefficients import loss_coefficients
+from .configuration import validate_predefined_tuning_datasets
 from .monitor import BestObservedValidation
 from .search_space import sample_and_apply, validate_search_space
-from .subsets import prepare_subsets
 
 
-STAGE_MONITORS = {
-    1: ("val_reconstruction_loss", "min"),
-    2: ("val_reco_mean_role_top1", "max"),
-    3: ("val_auc", "max"),
-}
-# Long GPU trials can legitimately spend substantially longer than the normal
-# Optuna heartbeat grace period between validation reports.  Keep heartbeats so
-# genuinely dead Slurm workers are eventually recovered, but never finalise a
-# live Stage-2/3 trial within its expected runtime.
 OPTUNA_HEARTBEAT_INTERVAL_SECONDS = 60
 OPTUNA_GRACE_PERIOD_SECONDS = 21600
 EXPECTED_MAX_SINGLE_TUNING_TRIAL_SECONDS = 7200
@@ -62,35 +52,39 @@ def load_config(config_name: str, overrides=None):
     base = compose_runtime_config(config_name)
     tuning_path = Path(__file__).resolve().parents[2] / "configs/tuning/common.yaml"
     tuning = OmegaConf.load(tuning_path)
+    OmegaConf.set_struct(base, False)
     return OmegaConf.merge(base, tuning, OmegaConf.from_dotlist(list(overrides or [])))
 
 
-def configure_stage(cfg, stage: int, trial, frozen_alpha=None):
-    cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))
-    if stage == 1:
-        cfg.task = "reconstruction"
-        cfg.loss.pop("classification_weight", None)
-        cfg.loss.edge_weight = 0.5
-        cfg.loss.hyperedge_weight = 0.5
-        cfg, params = sample_and_apply(trial, cfg, cfg.tuning.search_space)
-    elif stage == 2:
-        alpha = float(trial.suggest_categorical("alpha", list(cfg.tuning.alpha_grid)))
-        params = {"alpha": alpha}
-        cfg.task = "joint"
-        for key, value in loss_coefficients(alpha, 0.05).items():
+def configure_trial(cfg, trial):
+    """Sample all hyperparameters for the configured task."""
+    cfg = OmegaConf.create(
+        OmegaConf.to_container(cfg, resolve=True)
+    )
+
+    cfg, params = sample_and_apply(
+        trial, cfg, cfg.tuning.search_space
+    )
+
+    if cfg.task == "joint":
+        for name in ("alpha", "beta"):
+            spec = cfg.tuning.joint_search_space[name]
+
+            params[name] = trial.suggest_float(
+                name,
+                float(spec.low),
+                float(spec.high),
+                log=bool(spec.get("log", False)),
+            )
+
+        for key, value in loss_coefficients(
+            params["alpha"], params["beta"]
+        ).items():
             cfg.loss[key] = value
-    elif stage == 3:
-        if frozen_alpha is None:
-            raise ValueError("Stage 3 requires the selected Stage 2 alpha.")
-        beta = float(trial.suggest_categorical("beta", list(cfg.tuning.beta_grid)))
-        params = {"beta": beta, "frozen_alpha": float(frozen_alpha)}
-        cfg.task = "joint"
-        for key, value in loss_coefficients(float(frozen_alpha), beta).items():
-            cfg.loss[key] = value
-    else:
-        raise ValueError(f"Unknown tuning stage {stage}.")
-    if "alpha" in cfg.loss or "beta" in cfg.loss:
-        raise ValueError("Resolved production loss config must not contain alpha/beta keys.")
+
+    elif cfg.task != "classification":
+        raise ValueError(f"Unsupported tuning task: {cfg.task}")
+
     return cfg, params
 
 
@@ -105,122 +99,251 @@ def build_storage(sqlite_path: str):
     )
 
 
-def build_study(cfg, stage: int):
+def build_study(cfg, *, worker=False):
     storage = build_storage(str(cfg.tuning.sqlite_path))
-    monitor, mode = STAGE_MONITORS[stage]
-    if stage == 1:
+
+    seed = int(cfg.tuning.seed)
+
+    if worker:
+        seed = (seed + os.getpid() + time.time_ns()) % (2**32)
+
+    sampler_name = str(cfg.tuning.get("sampler", "tpe")).lower()
+
+    if sampler_name == "random":
+        sampler = optuna.samplers.RandomSampler(seed=seed)
+    elif sampler_name == "tpe":
         sampler = optuna.samplers.TPESampler(
-            seed=int(cfg.tuning.seed), multivariate=True,
+            seed=seed,
+            multivariate=True,
+            constant_liar=True,
             n_startup_trials=int(cfg.tuning.startup_trials),
         )
     else:
-        # Explicit WAITING trials below define the exact resumable grid.  A
-        # RandomSampler is intentional: Optuna's GridSampler cannot finalize
-        # externally enqueued retry trials because they have no private grid_id.
-        sampler = optuna.samplers.RandomSampler(seed=int(cfg.tuning.seed))
+        raise ValueError(f"Unsupported sampler: {sampler_name}")
+
     pruner_name = str(cfg.tuning.pruner).lower()
+
     if pruner_name in {"none", "nop"}:
         pruner = optuna.pruners.NopPruner()
     elif pruner_name == "median":
         pruner = optuna.pruners.MedianPruner(
             n_startup_trials=int(cfg.tuning.startup_trials),
-            n_warmup_steps=int(cfg.tuning.get("pruning_warmup_epochs", 4)), interval_steps=1,
+            n_warmup_steps=int(cfg.tuning.pruning_warmup_epochs),
+            interval_steps=1,
         )
     else:
-        raise ValueError(f"Unsupported pruner {cfg.tuning.pruner!r}.")
-    study = optuna.create_study(
-        study_name=str(cfg.tuning.study_name), storage=storage,
-        load_if_exists=True, direction="minimize" if mode == "min" else "maximize",
-        sampler=sampler, pruner=pruner,
+        raise ValueError(f"Unsupported pruner: {pruner_name}")
+
+    return optuna.create_study(
+        study_name=str(cfg.tuning.study_name),
+        storage=storage,
+        load_if_exists=True,
+        direction="minimize",
+        sampler=sampler,
+        pruner=pruner,
     )
-    if stage == 1:
-        metadata = stage1_budget_metadata(cfg)
-        existing = study.user_attrs.get("stage1_budget_metadata")
-        if existing is not None and existing != metadata:
-            raise RuntimeError("Refusing Stage-1 study with incompatible stored budget metadata; use a fresh campaign root.")
-        if existing is None:
-            study.set_user_attr("stage1_budget_metadata", metadata)
-    return study
-
-
-def stage1_budget_metadata(cfg):
-    manifest_value = cfg.tuning.get("subset_manifest_path")
-    if not manifest_value:
-        # Unit/integration callers may construct transient index files directly.
-        data = {"train_subset_hash": None, "validation_subset_hash": None}
-    else:
-        manifest = Path(str(manifest_value)).resolve()
-        data = json.loads(manifest.read_text())
-    search = json.dumps(OmegaConf.to_container(cfg.tuning.search_space, resolve=True), sort_keys=True)
-    return {"max_epochs": int(cfg.tuning.max_epochs), "min_epochs": int(cfg.tuning.min_epochs),
-            "target_count": int(cfg.tuning.target_completed_trials), "monitor": "val_reconstruction_loss",
-            "train_subset_hash": data["train_subset_hash"], "validation_subset_hash": data["validation_subset_hash"],
-            "search_space_hash": hashlib.sha256(search.encode()).hexdigest()}
 
 
 def completed_count(study) -> int:
     return sum(t.state == optuna.trial.TrialState.COMPLETE for t in study.get_trials(deepcopy=False))
 
 
-def grid_status(study, stage: int, configured_values) -> dict:
-    """Describe exact grid coverage without treating duplicate rows as coverage."""
-    key = "alpha" if stage == 2 else "beta"
-    expected = [float(value) for value in configured_values]
-    by_state = {name: [] for name in ("complete", "failed", "running", "waiting")}
-    complete_trials: dict[float, list[int]] = {value: [] for value in expected}
-    for trial in study.get_trials(deepcopy=False):
-        parameter = trial.params.get(key)
-        if parameter is None:
-            parameter = trial.system_attrs.get("fixed_params", {}).get(key)
-        if parameter is None:
-            continue
-        value = float(parameter)
-        if value not in complete_trials:
-            raise RuntimeError(
-                f"Study {study.study_name} contains unexpected {key}={value}; expected {expected}."
+
+
+
+
+def configure_campaign(cfg, dataset_size):
+    """Configure separate training and validation datasets for tuning."""
+    sizes = list(map(int, cfg.tuning.dataset_sizes))
+
+    if dataset_size not in sizes:
+        raise ValueError(f"Unsupported dataset size: {dataset_size}")
+
+    if cfg.task not in {"classification", "joint"}:
+        raise ValueError(f"Unsupported tuning task: {cfg.task}")
+
+    root = Path(str(cfg.tuning.output_dir)).resolve()
+    local_dataset_root = cfg.tuning.get("local_dataset_root", None)
+
+    if local_dataset_root is not None:
+        subset_dir = Path(str(local_dataset_root)).resolve()
+        if not subset_dir.is_dir():
+            raise FileNotFoundError(
+                f"Local dataset directory not found: {subset_dir}"
             )
-        state = trial.state.name.lower()
-        mapped = "failed" if state == "fail" else state
-        if mapped in by_state:
-            by_state[mapped].append({"value": value, "trial": trial.number})
-        if state == "complete":
-            complete_trials[value].append(trial.number)
-    unique = [value for value in expected if complete_trials[value]]
-    return {
-        "parameter": key,
-        "configured_values": expected,
-        "complete_rows": sum(len(numbers) for numbers in complete_trials.values()),
-        "unique_completed_values": unique,
-        "missing_values": [value for value in expected if not complete_trials[value]],
-        "duplicates": {str(value): numbers for value, numbers in complete_trials.items() if len(numbers) > 1},
-        "failed_values": by_state["failed"],
-        "running_values": by_state["running"],
-        "waiting_values": by_state["waiting"],
-    }
+    else:
+        subset_dir = (root / str(dataset_size)).resolve()
+
+    task_root = root / configured_topology(cfg) / str(cfg.task)
+    study_dir = task_root / str(dataset_size)
+
+    cfg.tuning.enabled = True
+    cfg.tuning.dataset_size = dataset_size
+
+    budget = cfg.tuning.budgets[str(cfg.task)][str(dataset_size)]
+
+    for key in (
+        "target_completed_trials",
+        "max_attempted_trials",
+        "startup_trials",
+    ):
+        cfg.tuning[key] = int(budget[key])
+
+    cfg.tuning.fresh_random_trials = int(
+        budget.get("fresh_random_trials", 0)
+    )
+
+    # Apply task- and dataset-specific search-space overrides.
+    task_overrides = cfg.tuning.get(
+        "search_space_overrides", {}
+    ).get(str(cfg.task), {})
+
+    size_overrides = task_overrides.get(str(dataset_size), {})
+
+    for space_name, parameters in size_overrides.items():
+        search_space = cfg.tuning[space_name]
+
+        for name, specification in parameters.items():
+            search_space[name] = specification
+
+    cfg.tuning.campaign_root = str(task_root)
+    cfg.tuning.output_dir = str(study_dir)
+    cfg.tuning.sqlite_path = str(task_root / "optuna.sqlite3")
+    cfg.tuning.study_name = (
+        f"{configured_topology(cfg)}_{cfg.task}_{dataset_size}"
+    )
+
+    cfg.dataset.mode = "predefined_datasets"
+    cfg.dataset.root = str(subset_dir)
+    cfg.dataset.train_set = "train"
+    cfg.dataset.val_set = "validation"
+    cfg.dataset.predict_set = None
+    cfg.dataset.source_h5_path = None
+    cfg.dataset.pop("split", None)
+
+    cfg.predicting.split = None
+    cfg.predicting.source_indices_file = None
 
 
-def completed_grid_count(study, stage: int, configured_values) -> int:
-    return len(grid_status(study, stage, configured_values)["unique_completed_values"])
+    expected_val = round(
+        dataset_size * float(cfg.tuning.validation_fraction)
+    )
+
+    validate_predefined_tuning_datasets(
+        cfg,
+        training_count=dataset_size,
+        validation_count=expected_val,
+    )
+
+    return cfg
 
 
-def enqueue_missing_grid_values(study, stage: int, configured_values) -> list[float]:
-    """Queue only values with no completed, running, or waiting trial."""
-    status = grid_status(study, stage, configured_values)
-    occupied = {
-        float(entry["value"])
-        for name in ("running_values", "waiting_values")
-        for entry in status[name]
-    }
-    queued = []
-    key = status["parameter"]
-    for value in status["missing_values"]:
-        if value not in occupied:
-            study.enqueue_trial({key: value})
-            queued.append(value)
-    return queued
+def initialise_from_previous_size(cfg, study):
+    """Transfer hyperparameters, not weights or objective values."""
+    sizes = list(map(int, cfg.tuning.dataset_sizes))
+    size = int(cfg.tuning.dataset_size)
+    position = sizes.index(size)
+
+    if position == 0:
+        study.set_user_attr("initialised", True)
+        return
+
+    if study.user_attrs.get("initialised", False):
+        return
+
+    previous_size = sizes[position - 1]
+
+    previous_name = (
+        f"{configured_topology(cfg)}_{cfg.task}_{previous_size}"
+    )
+
+    previous = optuna.load_study(
+        study_name=previous_name,
+        storage=build_storage(str(cfg.tuning.sqlite_path)),
+    )
+
+    complete = previous.get_trials(
+        deepcopy=False,
+        states=(optuna.trial.TrialState.COMPLETE,),
+    )
+
+    running = previous.get_trials(
+        deepcopy=False,
+        states=(optuna.trial.TrialState.RUNNING,),
+    )
+
+    if running:
+        raise RuntimeError(
+            f"Previous study {previous_name} still has running trials."
+        )
+
+    target = previous.user_attrs.get("target_completed_trials")
+
+    if target is None or len(complete) < int(target):
+        raise RuntimeError(
+            f"Previous study {previous_name} has not reached its target."
+        )
+
+    ranked = sorted(complete, key=lambda trial: trial.value)
+
+    count = int(cfg.tuning.get("transfer_top_k", 5))
+    selected = []
+
+    for trial in ranked:
+        params = dict(trial.params)
+
+        depth = int(params["model.num_message_passing_layers"])
+        depth_spec = cfg.tuning.search_space[
+            "model.num_message_passing_layers"
+        ]
+
+        if not int(depth_spec.low) <= depth <= int(depth_spec.high):
+            continue
+
+        # Convert legacy categorical batch sizes.
+        if "dataset.batch_size" in params:
+            batch_size = int(params.pop("dataset.batch_size"))
+
+            if batch_size not in (128, 256, 512, 1024, 2048, 4096):
+                continue
+
+            params["dataset.batch_size_exp"] = (
+                batch_size.bit_length() - 1
+            )
+
+        if params["dataset.batch_size_exp"] not in range(7, 13):
+            continue
+
+        selected.append((trial, params))
+
+        if len(selected) >= count:
+            break
+
+    if len(selected) < count:
+        raise RuntimeError(
+            "Not enough compatible configurations to transfer."
+        )
+
+    for trial, params in selected:
+        study.enqueue_trial(
+            params,
+            user_attrs={
+                "parent_study": previous_name,
+                "parent_trial": trial.number,
+                "parent_dataset_size": previous_size,
+            },
+            skip_if_exists=True,
+        )
+
+    study.set_user_attr("parent_study", previous_name)
+    study.set_user_attr(
+        "transferred_trial_numbers",
+        [trial.number for trial, _ in selected],
+    )
+    study.set_user_attr("initialised", True)
 
 
-def objective_factory(cfg, stage: int, frozen_alpha=None):
+def objective_factory(cfg):
     output_root = Path(str(cfg.tuning.output_dir)).expanduser().resolve()
 
     def objective(trial):
@@ -228,44 +351,32 @@ def objective_factory(cfg, stage: int, frozen_alpha=None):
         if trial_dir.exists() and any(trial_dir.iterdir()):
             raise FileExistsError(f"Trial output directory already contains data: {trial_dir}")
         trial_dir.mkdir(parents=True, exist_ok=False)
-        monitor, mode = STAGE_MONITORS[stage]
+        monitor, mode = "val_classification_loss", "min"
         started = time.time()
         try:
-            trial_cfg, params = configure_stage(cfg, stage, trial, frozen_alpha=frozen_alpha)
-            configure_tuning_data_isolation(
-                trial_cfg,
-                canonical_split_path=trial_cfg.dataset.split.cache_path,
-                train_indices_path=trial_cfg.tuning.train_indices_file,
-                validation_indices_path=trial_cfg.tuning.validation_indices_file,
-            )
-            trial_cfg.tuning.checkpointing = stage in (2, 3)
+            trial_cfg, params = configure_trial(cfg, trial)
+            trial_cfg.tuning.checkpointing = False
             trial_cfg.tuning.monitor = monitor
             trial_cfg.tuning.direction = mode
             trial_cfg.tuning.output_dir = str(trial_dir)
             trial_cfg.paths.training_manifest = str(trial_dir / "exploratory_training_manifest.json")
             trial_cfg.paths.savedir = str(trial_dir / "logs")
-            trial_cfg.trainer.epochs = int(cfg.tuning.max_epochs)
-            if stage == 1:
-                trial_cfg.trainer.min_epochs = int(cfg.tuning.min_epochs)
+            trial_cfg.trainer.epochs = int(
+                cfg.tuning.max_epochs_by_size[str(cfg.tuning.dataset_size)]
+            )
+            trial_cfg.trainer.pop("max_steps", None)
+            trial_cfg.trainer.pop("val_check_interval", None)
+            trial_cfg.trainer.min_epochs = 0
+            trial_cfg.trainer.check_val_every_n_epoch = 1
+            trial_cfg.lr_scheduler.frequency = 1
+            trial_cfg.lr_scheduler.patience = 5
             trial_cfg.early_stopping.enabled = True
-            trial_cfg.early_stopping.patience = int(cfg.tuning.early_stopping_patience)
-            if stage in (2, 3):
-                OmegaConf.update(
-                    trial_cfg, "validation_diagnostics.role_ranking_enabled", True,
-                    merge=False, force_add=True,
-                )
-                OmegaConf.update(
-                    trial_cfg, "validation_diagnostics.classification_metrics_enabled", True,
-                    merge=False, force_add=True,
-                )
-                OmegaConf.update(
-                    trial_cfg, "validation_diagnostics.every_n_epochs", 1,
-                    merge=False, force_add=True,
-                )
-                OmegaConf.update(
-                    trial_cfg, "validation_diagnostics.max_events", 10000,
-                    merge=False, force_add=True,
-                )
+            trial_cfg.early_stopping.patience = int(
+                cfg.tuning.early_stopping_patience
+            )
+            trial_cfg.validation_diagnostics.role_ranking_enabled = False
+            trial_cfg.validation_diagnostics.classification_metrics_enabled = False
+
             _atomic_yaml(trial_dir / "sampled_parameters.yaml", params)
             _atomic_yaml(
                 trial_dir / "resolved_trial_config.yaml",
@@ -273,7 +384,6 @@ def objective_factory(cfg, stage: int, frozen_alpha=None):
             )
             recorder = BestObservedValidation(monitor, mode, trial=trial)
             budget = {"max_epochs": int(trial_cfg.trainer.epochs),
-                      "min_epochs": int(trial_cfg.trainer.get("min_epochs", 0)),
                       "early_stopping_patience": int(trial_cfg.early_stopping.patience),
                       "monitor": monitor, "direction": mode}
             trial.set_user_attr("training_budget", budget)
@@ -284,7 +394,7 @@ def objective_factory(cfg, stage: int, frozen_alpha=None):
             training_manifest = trial_dir / "exploratory_training_manifest.json"
             if training_manifest.is_file():
                 manifest_data = json.loads(training_manifest.read_text())
-                manifest_data["stage1_training_budget"] = budget
+                manifest_data["training_budget"] = budget
                 _atomic_json(training_manifest, manifest_data)
             summary = recorder.summary()
             summary.update(
@@ -328,22 +438,22 @@ def _terminal_counts(study):
                                optuna.trial.TrialState.FAIL} for trial in study.get_trials(deepcopy=False))
 
 
-def reserve_stage1_attempt(sqlite_path, study_name, limit):
+def reserve_attempt(sqlite_path, study_name, limit):
     """Reserve one attempt while holding SQLite's cross-process write lock."""
     connection = sqlite3.connect(str(Path(sqlite_path).resolve()), timeout=120, isolation_level=None)
     try:
         connection.execute("BEGIN IMMEDIATE")
         connection.execute(
-            "CREATE TABLE IF NOT EXISTS stage1_attempt_reservations ("
+            "CREATE TABLE IF NOT EXISTS attempt_reservations ("
             "study_name TEXT NOT NULL, slot INTEGER NOT NULL, worker TEXT NOT NULL, "
             "status TEXT NOT NULL, trial_number INTEGER, created_unix REAL NOT NULL, "
             "finished_unix REAL, PRIMARY KEY(study_name, slot))"
         )
-        columns = [row[1] for row in connection.execute("PRAGMA table_info(stage1_attempt_reservations)")]
+        columns = [row[1] for row in connection.execute("PRAGMA table_info(attempt_reservations)")]
         expected = ["study_name", "slot", "worker", "status", "trial_number", "created_unix", "finished_unix"]
         if columns != expected:
             raise RuntimeError(
-                "Incompatible Stage-1 attempt reservation table; use a fresh campaign ID. "
+                "Incompatible Optuna attempt reservation table; use a fresh campaign ID. "
                 f"expected={expected}, observed={columns}"
             )
         study_row = connection.execute(
@@ -352,20 +462,20 @@ def reserve_stage1_attempt(sqlite_path, study_name, limit):
         if study_row is None:
             raise RuntimeError(f"Optuna study {study_name!r} does not exist in {sqlite_path}.")
         attempted = int(connection.execute(
-            "SELECT COUNT(*) FROM trials WHERE study_id=?", (study_row[0],)
+            "SELECT COUNT(*) FROM trials WHERE study_id=? AND state != 'WAITING'", (study_row[0],)
         ).fetchone()[0])
         reserved = int(connection.execute(
-            "SELECT COUNT(*) FROM stage1_attempt_reservations WHERE study_name=? AND status='reserved'",
+            "SELECT COUNT(*) FROM attempt_reservations WHERE study_name=? AND status='reserved'",
             (study_name,),
         ).fetchone()[0])
         if attempted + reserved >= int(limit):
             connection.execute("COMMIT"); return None
         next_slot = int(connection.execute(
-            "SELECT COALESCE(MAX(slot), -1) + 1 FROM stage1_attempt_reservations WHERE study_name=?",
+            "SELECT COALESCE(MAX(slot), -1) + 1 FROM attempt_reservations WHERE study_name=?",
             (study_name,),
         ).fetchone()[0])
         connection.execute(
-            "INSERT INTO stage1_attempt_reservations VALUES (?,?,?,?,?,?,?)",
+            "INSERT INTO attempt_reservations VALUES (?,?,?,?,?,?,?)",
             (study_name, next_slot, f"{socket.gethostname()}:{os.getpid()}",
              "reserved", None, time.time(), None),
         )
@@ -375,20 +485,20 @@ def reserve_stage1_attempt(sqlite_path, study_name, limit):
     finally: connection.close()
 
 
-def finish_stage1_attempt(sqlite_path, study_name, slot, *, trial_number=None):
+def finish_attempt(sqlite_path, study_name, slot, *, trial_number=None):
     """Mark a reservation consumed by a trial, or explicitly abandoned."""
     status = "consumed" if trial_number is not None else "abandoned"
     connection = sqlite3.connect(str(Path(sqlite_path).resolve()), timeout=120, isolation_level=None)
     try:
         connection.execute("BEGIN IMMEDIATE")
         changed = connection.execute(
-            "UPDATE stage1_attempt_reservations SET status=?, trial_number=?, finished_unix=? "
+            "UPDATE attempt_reservations SET status=?, trial_number=?, finished_unix=? "
             "WHERE study_name=? AND slot=? AND status='reserved'",
             (status, trial_number, time.time(), study_name, int(slot)),
         ).rowcount
         if changed != 1:
             raise RuntimeError(
-                f"Stage-1 reservation {study_name}:{slot} is missing or no longer owned as reserved."
+                f"Optuna reservation {study_name}:{slot} is missing or no longer owned as reserved."
             )
         connection.execute("COMMIT")
     except Exception:
@@ -418,111 +528,161 @@ def remaining_walltime(deadline=None, now=None, worker_start=None):
         return float(value) - now, "explicit_deadline"
     if os.getenv("SLURM_JOB_ID"):
         raise RuntimeError(
-            "Production Stage-1 Slurm worker has no usable SLURM_JOB_END_TIME or --worker-deadline."
+            "Production Optuna Slurm worker has no usable SLURM_JOB_END_TIME or --worker-deadline."
         )
     warnings.warn("No Slurm end time or explicit worker deadline; walltime guard cannot infer remaining time.")
     return None, "unavailable"
 
 
-def run_worker(cfg, stage: int, frozen_alpha=None, worker_deadline=None, summary_path=None):
+def exploration_phase(cfg, study):
+    trials = study.get_trials(deepcopy=False)
+
+    if any(
+        t.state == optuna.trial.TrialState.WAITING
+        and "parent_trial" in t.user_attrs
+        for t in trials
+    ):
+        return "transfer"
+
+    fresh_complete = sum(
+        t.state == optuna.trial.TrialState.COMPLETE
+        and t.user_attrs.get("exploration_phase") == "random"
+        and "parent_trial" not in t.user_attrs
+        for t in trials
+    )
+
+    if fresh_complete < int(cfg.tuning.fresh_random_trials):
+        return "random"
+
+    return "tpe"
+
+
+def run_worker(cfg, worker_deadline=None, summary_path=None):
     worker_started = time.time()
-    study = build_study(cfg, stage)
+    study = build_study(cfg, worker=True)
+
+    if not study.user_attrs.get("initialised", False):
+        raise RuntimeError("Initialise the study before launching workers.")
+
     target = int(cfg.tuning.target_completed_trials)
-    grid_values = None
-    if stage in (2, 3):
-        grid_values = list(cfg.tuning.alpha_grid if stage == 2 else cfg.tuning.beta_grid)
-        if target != len({float(value) for value in grid_values}):
-            raise ValueError(
-                f"Stage {stage} target_completed_trials={target} does not match unique grid size "
-                f"{len(set(map(float, grid_values)))}."
-            )
-        enqueue_missing_grid_values(study, stage, grid_values)
-    max_attempts = int(cfg.tuning.get("trials_per_worker", target))
-    campaign_max_attempts = int(cfg.tuning.get("max_attempted_trials", target))
-    minimum_remaining = int(cfg.tuning.get("min_remaining_seconds", 0))
+    max_attempts = int(cfg.tuning.trials_per_worker)
+    campaign_max_attempts = int(cfg.tuning.max_attempted_trials)
+    minimum_remaining = int(cfg.tuning.min_remaining_seconds)
+
     attempts = 0
     local_trials = []
     stop_reason = "worker_attempt_limit"
-    # Constructing an objective requires full training configuration; do it only
-    # after the pre-trial walltime check has allowed a trial to start.
-    objective = None
-    coverage = lambda: (completed_count(study) if grid_values is None
-                        else completed_grid_count(study, stage, grid_values))
-    while coverage() < target and attempts < max_attempts:
-        if grid_values is not None:
-            enqueue_missing_grid_values(study, stage, grid_values)
-            status = grid_status(study, stage, grid_values)
-            if not status["waiting_values"] and status["missing_values"]:
-                running = {float(entry["value"]) for entry in status["running_values"]}
-                if set(status["missing_values"]).issubset(running):
-                    stop_reason = "missing_grid_values_already_in_flight"
-                    break
-        if stage == 1:
-            remaining, source = remaining_walltime(
-                worker_deadline, worker_start=worker_started
+
+    active_phase = None
+
+    while completed_count(study) < target and attempts < max_attempts:
+
+        phase = exploration_phase(cfg, study)
+
+        if phase != active_phase:
+            phase_cfg = OmegaConf.create(
+                OmegaConf.to_container(cfg, resolve=True)
             )
-            if remaining is not None and remaining < minimum_remaining:
-                stop_reason = f"walltime_guard:{source}"
-                break
-            reservation = reserve_stage1_attempt(
-                cfg.tuning.sqlite_path, study.study_name, campaign_max_attempts
-            )
-            if reservation is None:
-                stop_reason = "maximum_attempted_trials_reserved"
-                break
-        if objective is None:
-            objective = objective_factory(cfg, stage, frozen_alpha=frozen_alpha)
-        new_trials = []
-        try:
-            before = {trial.number for trial in study.get_trials(deepcopy=False)}
-            study.optimize(objective, n_trials=1, n_jobs=1, catch=(Exception,))
-            new_trials = [trial.number for trial in study.get_trials(deepcopy=False)
-                          if trial.number not in before]
-            local_trials.extend(new_trials)
-        except RuntimeError as exc:
-            if "Study.stop" not in str(exc) and "grid" not in str(exc).lower():
-                raise
+
+            if phase in {"transfer", "random"}:
+                phase_cfg.tuning.sampler = "random"
+                phase_cfg.tuning.pruner = "none"
+
+            study = build_study(phase_cfg, worker=True)
+            objective = objective_factory(phase_cfg)
+            active_phase = phase
+
+            print(f"Exploration phase: {phase}", flush=True)
+
+        remaining, source = remaining_walltime(
+            worker_deadline,
+            worker_start=worker_started,
+        )
+
+        if remaining is not None and remaining < minimum_remaining:
+            stop_reason = f"walltime_guard:{source}"
             break
+
+        reservation = reserve_attempt(
+            cfg.tuning.sqlite_path,
+            study.study_name,
+            campaign_max_attempts,
+        )
+
+        if reservation is None:
+            stop_reason = "maximum_attempted_trials_reserved"
+            break
+
+        reservation_consumed = False
+
+        def tracked_objective(trial):
+            nonlocal reservation_consumed
+
+            local_trials.append(trial.number)
+
+            finish_attempt(
+                cfg.tuning.sqlite_path,
+                study.study_name,
+                reservation,
+                trial_number=trial.number,
+            )
+
+            reservation_consumed = True
+
+            trial.set_user_attr(
+                "exploration_phase",
+                "transfer" if "parent_trial" in trial.user_attrs else phase,
+            )
+
+            return objective(trial)
+
+        try:
+            study.optimize(
+                tracked_objective,
+                n_trials=1,
+                n_jobs=1,
+                catch=(Exception,),
+            )
         finally:
-            if stage == 1:
-                finish_stage1_attempt(
-                    cfg.tuning.sqlite_path, study.study_name, reservation,
-                    trial_number=new_trials[0] if len(new_trials) == 1 else None,
+            if not reservation_consumed:
+                finish_attempt(
+                    cfg.tuning.sqlite_path,
+                    study.study_name,
+                    reservation,
                 )
+
         attempts += 1
-    if coverage() >= target:
+
+    if completed_count(study) >= target:
         stop_reason = "completed_target_reached"
-    output_dir = Path(str(cfg.tuning.get("output_dir", Path(summary_path).parent if summary_path else ".")))
-    write_study_summary(study, output_dir, stage, configured_values=grid_values)
-    counts = {state.name.lower(): 0 for state in optuna.trial.TrialState}
-    for trial in study.get_trials(deepcopy=False): counts[trial.state.name.lower()] += 1
-    destination = Path(summary_path) if summary_path else output_dir / "workers" / f"worker_{os.getenv('SLURM_ARRAY_TASK_ID', os.getpid())}.json"
-    local = [trial for trial in study.get_trials(deepcopy=False) if trial.number in local_trials]
+
+    output_dir = Path(str(cfg.tuning.output_dir))
+
+    write_study_summary(study, output_dir)
+
+    destination = (
+        Path(summary_path)
+        if summary_path
+        else output_dir / "workers" /
+        f"worker_{socket.gethostname()}_{os.getpid()}.json"
+    )
+
     _atomic_json(destination, {
         "topology": configured_topology(cfg),
-        "stage": stage,
-        "slurm_job_id": os.getenv("SLURM_JOB_ID"),
-        "slurm_array_task_id": os.getenv("SLURM_ARRAY_TASK_ID"),
-        "worker_start_time": datetime.fromtimestamp(worker_started, timezone.utc).isoformat(),
+        "task": str(cfg.task),
+        "dataset_size": int(cfg.tuning.dataset_size),
+        "worker_start_time": datetime.fromtimestamp(
+            worker_started, timezone.utc
+        ).isoformat(),
         "worker_end_time": datetime.now(timezone.utc).isoformat(),
         "stop_reason": stop_reason,
-        "minimum_remaining_seconds": minimum_remaining,
-        "local": {
-            "attempted": len(local_trials), "trial_numbers": local_trials,
-            "complete": sum(t.state == optuna.trial.TrialState.COMPLETE for t in local),
-            "pruned": sum(t.state == optuna.trial.TrialState.PRUNED for t in local),
-            "failed": sum(t.state == optuna.trial.TrialState.FAIL for t in local),
-        },
-        "campaign": {
-            "waiting": counts["waiting"], "running": counts["running"],
-            "complete": counts["complete"], "pruned": counts["pruned"],
-            "failed": counts["fail"],
-            "attempted_total": sum(counts[name] for name in ("running", "complete", "pruned", "fail")),
-        },
+        "local_trial_numbers": local_trials,
+        "local_attempts": attempts,
+        "campaign_completed_trials": completed_count(study),
     })
 
 
-def write_study_summary(study, output_dir: Path, stage: int, configured_values=None):
+def write_study_summary(study, output_dir: Path):
     output_dir.mkdir(parents=True, exist_ok=True)
     rows = []
     for trial in study.get_trials(deepcopy=False):
@@ -532,7 +692,7 @@ def write_study_summary(study, output_dir: Path, stage: int, configured_values=N
             **{f"user.{key}": value for key, value in trial.user_attrs.items()},
         })
     fields = sorted({key for row in rows for key in row}) if rows else ["trial_number", "state", "value"]
-    csv_path = output_dir / f"stage{stage}_trials.csv"
+    csv_path = output_dir / "trials.csv"
     csv_tmp = csv_path.with_suffix(f".csv.tmp-{os.getpid()}")
     with csv_tmp.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=fields)
@@ -542,60 +702,104 @@ def write_study_summary(study, output_dir: Path, stage: int, configured_values=N
     for trial in study.get_trials(deepcopy=False):
         counts[trial.state.name.lower()] += 1
     payload = {
-        "study_name": study.study_name, "stage": stage, "trial_counts": counts,
-        "completed_target": completed_count(study),
+        "study_name": study.study_name, "trial_counts": counts,
+        "completed_trials": completed_count(study),
     }
-    if stage in (2, 3):
-        values = configured_values or (ALPHA_GRID if stage == 2 else BETA_GRID)
-        payload["grid_coverage"] = grid_status(study, stage, values)
-        payload["completed_target"] = len(payload["grid_coverage"]["unique_completed_values"])
-    _atomic_json(output_dir / f"stage{stage}_study_status.json", payload)
+    if completed_count(study):
+        payload["best_trial"] = study.best_trial.number
+        payload["best_value"] = study.best_value
+        payload["best_params"] = study.best_params
+
+    _atomic_json(output_dir / "study_status.json", payload)
 
 
 def parse_args():
     parser = argparse.ArgumentParser()
-    sub = parser.add_subparsers(dest="command", required=True)
-    prep = sub.add_parser("prepare-subsets")
-    prep.add_argument("--split-cache", required=True); prep.add_argument("--source-h5", required=True)
-    prep.add_argument("--output-dir", required=True); prep.add_argument("--seed", type=int, default=42)
-    prep.add_argument("--train-count", type=int)
-    prep.add_argument("--validation-count", type=int)
-    prep.add_argument("--train-fraction", type=float)
-    prep.add_argument("--validation-fraction", type=float)
-    prep.add_argument("--graph-config")
-    for command in ("worker", "init"):
+
+    sub = parser.add_subparsers(
+        dest="command",
+        required=True,
+    )
+
+    for command in ("init", "worker", "status"):
         worker = sub.add_parser(command)
+
         worker.add_argument("--config-name", required=True)
-        worker.add_argument("--stage", required=True, type=int, choices=(1, 2, 3))
-        worker.add_argument("--frozen-alpha", type=float)
+        worker.add_argument("--dataset-size", required=True, type=int)
         worker.add_argument("--worker-deadline", type=float)
         worker.add_argument("--worker-summary-path")
         worker.add_argument("--override", action="append", default=[])
+
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
-    if args.command == "prepare-subsets":
-        result = prepare_subsets(args.split_cache, args.source_h5, args.output_dir, seed=args.seed,
-                                 train_count=args.train_count, validation_count=args.validation_count,
-                                 train_fraction=args.train_fraction, validation_fraction=args.validation_fraction,
-                                 graph_config=args.graph_config)
-        print(json.dumps(result, indent=2, sort_keys=True))
-        return
-    setup_torch_runtime()
-    cfg = load_config(args.config_name, args.override)
-    validate_search_space(cfg, cfg.tuning.search_space) if args.stage == 1 else None
+
+    cfg = load_config(
+        args.config_name,
+        args.override,
+    )
+
+    cfg = configure_campaign(cfg, args.dataset_size)
+
+    validate_search_space(
+        cfg,
+        cfg.tuning.search_space,
+    )
+
     if args.command == "init":
-        study = build_study(cfg, args.stage)
-        values = None
-        if args.stage in (2, 3):
-            values = list(cfg.tuning.alpha_grid if args.stage == 2 else cfg.tuning.beta_grid)
-        write_study_summary(study, Path(str(cfg.tuning.output_dir)), args.stage, configured_values=values)
-        print(f"Initialized persistent study {study.study_name} at {cfg.tuning.sqlite_path}")
+        study = build_study(cfg)
+
+        target = int(cfg.tuning.target_completed_trials)
+        existing = study.user_attrs.get("target_completed_trials")
+
+        if existing is not None and existing != target:
+            if study.get_trials(deepcopy=False):
+                raise RuntimeError(
+                    "Study already has a different trial target."
+                )
+
+        study.set_user_attr("target_completed_trials", target)
+
+        initialise_from_previous_size(cfg, study)
+
+        write_study_summary(
+            study,
+            Path(str(cfg.tuning.output_dir)),
+        )
+
+        print(f"Initialised study: {study.study_name}")
+        print(f"Storage: {cfg.tuning.sqlite_path}")
         return
-    run_worker(cfg, args.stage, frozen_alpha=args.frozen_alpha,
-               worker_deadline=args.worker_deadline, summary_path=args.worker_summary_path)
+
+    if args.command == "status":
+        study = optuna.load_study(
+            study_name=str(cfg.tuning.study_name),
+            storage=build_storage(str(cfg.tuning.sqlite_path)),
+        )
+
+        write_study_summary(
+            study,
+            Path(str(cfg.tuning.output_dir)),
+        )
+
+        print(f"Study: {study.study_name}")
+        print(f"Completed trials: {completed_count(study)}")
+
+        if completed_count(study):
+            print(f"Best value: {study.best_value}")
+            print(f"Best parameters: {study.best_params}")
+
+        return
+
+    setup_torch_runtime()
+
+    run_worker(
+        cfg,
+        worker_deadline=args.worker_deadline,
+        summary_path=args.worker_summary_path,
+    )
 
 
 if __name__ == "__main__":

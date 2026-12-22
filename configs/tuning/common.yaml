@@ -1,42 +1,29 @@
 tuning:
   seed: 42
-  train_indices_file: null
-  validation_indices_file: null
-  subset_manifest_path: null
-  target_completed_trials: 24
-  max_attempted_trials: 32
+  dataset_sizes:
+  - 40000
+  - 200000
+  - 1000000
+  - 4000000
+  - 8000000
+  validation_fraction: 0.1
+  output_dir: /data/sdellasa/phenoReco/ntuples/HyPER_h5/optuna
   trials_per_worker: 4
-  startup_trials: 5
-  max_epochs: 12
-  min_epochs: 4
-  early_stopping_patience: 3
   pruner: median
-  pruning_warmup_epochs: 4
   min_remaining_seconds: 7200
-  monitor: val_reconstruction_loss
+  monitor: val_classification_loss
   direction: min
-  alpha_grid:
-  - 0.05
-  - 0.1
-  - 0.2
-  - 0.3
-  - 0.4
-  - 0.5
-  - 0.6
-  - 0.7
-  - 0.8
-  - 0.9
-  - 0.95
-  beta_grid:
-  - 0.01
-  - 0.02
-  - 0.03
-  - 0.05
-  - 0.07
-  - 0.1
-  - 0.3
-  - 0.5
-  - 0.7
+  checkpointing: false
+  validation_batch_size: 1024
+  transfer_top_k: 5
+  max_epochs_by_size:
+    '40000': 500
+    '200000': 300
+    '1000000': 150
+    '4000000': 150
+    '8000000': 150
+  pruning_warmup_epochs: 20
+  early_stopping_patience: 20
   search_space:
     optimizer.learning_rate:
       type: float
@@ -62,7 +49,144 @@ tuning:
     model.contraction_feats:
       type: categorical
       values:
+      - 16
+      - 32
       - 64
       - 128
       - 192
       - 256
+    model.num_message_passing_layers:
+      type: int
+      low: 2
+      high: 4
+    dataset.batch_size:
+      type: power_of_two
+      low: 7
+      high: 12
+  joint_search_space:
+    alpha:
+      type: float
+      low: 0.05
+      high: 0.95
+    beta:
+      type: float
+      low: 0.001
+      high: 0.2
+      log: true
+  search_space_overrides:
+    classification:
+      '40000':
+        search_space:
+          dataset.batch_size:
+            type: categorical
+            values: [128, 256, 512, 1024, 2048, 4096]
+          model.num_message_passing_layers:
+            type: int
+            low: 2
+            high: 5
+    joint:
+      '200000':
+        search_space:
+          optimizer.learning_rate:
+            type: float
+            low: 1.0e-05
+            high: 0.01
+            log: true
+        joint_search_space:
+          beta:
+            type: float
+            low: 0.01
+            high: 0.4
+            log: true
+      '1000000':
+        search_space:
+          optimizer.learning_rate:
+            type: float
+            low: 1.0e-05
+            high: 0.01
+            log: true
+        joint_search_space:
+          beta:
+            type: float
+            low: 0.01
+            high: 0.6
+            log: true
+      '4000000':
+        search_space:
+          optimizer.learning_rate:
+            type: float
+            low: 1.0e-05
+            high: 0.01
+            log: true
+        joint_search_space:
+          beta:
+            type: float
+            low: 0.01
+            high: 0.6
+            log: true
+      '8000000':
+        search_space:
+          optimizer.learning_rate:
+            type: float
+            low: 1.0e-05
+            high: 0.01
+            log: true
+        joint_search_space:
+          beta:
+            type: float
+            low: 0.01
+            high: 0.6
+            log: true
+  budgets:
+    classification:
+      '40000':
+        target_completed_trials: 60
+        max_attempted_trials: 100
+        startup_trials: 15
+        fresh_random_trials: 0
+      '200000':
+        target_completed_trials: 40
+        max_attempted_trials: 65
+        startup_trials: 10
+        fresh_random_trials: 10
+      '1000000':
+        target_completed_trials: 30
+        max_attempted_trials: 70
+        startup_trials: 5
+        fresh_random_trials: 5
+      '4000000':
+        target_completed_trials: 20
+        max_attempted_trials: 60
+        startup_trials: 5
+        fresh_random_trials: 5
+      '8000000':
+        target_completed_trials: 15
+        max_attempted_trials: 24
+        startup_trials: 5
+        fresh_random_trials: 5
+    joint:
+      '40000':
+        target_completed_trials: 120
+        max_attempted_trials: 160
+        startup_trials: 20
+        fresh_random_trials: 20
+      '200000':
+        target_completed_trials: 90
+        max_attempted_trials: 250
+        startup_trials: 10
+        fresh_random_trials: 10
+      '1000000':
+        target_completed_trials: 40
+        max_attempted_trials: 120
+        startup_trials: 5
+        fresh_random_trials: 5
+      '4000000':
+        target_completed_trials: 11
+        max_attempted_trials: 100
+        startup_trials: 5
+        fresh_random_trials: 5
+      '8000000':
+        target_completed_trials: 20
+        max_attempted_trials: 32
+        startup_trials: 5
+        fresh_random_trials: 5

@@ -46,6 +46,7 @@ class BestObservedValidation(Callback):
         if value is None or not math.isfinite(value):
             return
         epoch = int(trainer.current_epoch)
+        step = int(trainer.global_step)
         if self.observations and self.observations[-1]["epoch"] == epoch:
             return
         metrics = {}
@@ -56,7 +57,7 @@ class BestObservedValidation(Callback):
                 continue
             if scalar is not None and math.isfinite(scalar):
                 metrics[str(name)] = scalar
-        self.observations.append({"epoch": epoch, "value": value, "metrics": metrics})
+        self.observations.append({"epoch": epoch, "step": step, "value": value, "metrics": metrics})
         if self.trial is not None:
             self.trial.report(value, step=epoch)
             if self.trial.should_prune():
@@ -64,7 +65,7 @@ class BestObservedValidation(Callback):
                 self.pruning_epoch = epoch
                 self._write_trial_attributes()
                 import optuna
-                raise optuna.TrialPruned(f"Pruned at validation epoch {epoch}.")
+                raise optuna.TrialPruned(f"Pruned at epoch {epoch} (optimiser step {step}).")
 
     def on_train_end(self, trainer, pl_module):
         early = getattr(trainer, "early_stopping_callback", None)
@@ -83,9 +84,11 @@ class BestObservedValidation(Callback):
             "mode": self.mode,
             "best_observed_monitor_value": best["value"],
             "best_observed_monitor_epoch": best["epoch"],
+            "best_observed_monitor_step": best["step"],
             "best_epoch_metrics": best["metrics"],
             "final_observed_monitor_value": final["value"],
             "final_observed_monitor_epoch": final["epoch"],
+            "final_observed_monitor_step": final["step"],
             "final_epoch_metrics": final["metrics"],
             "number_of_valid_monitor_observations": len(self.observations),
             "stopped_early": self.stopped_early,
@@ -101,6 +104,7 @@ class BestObservedValidation(Callback):
         for key in (
             "best_observed_monitor_value", "best_observed_monitor_epoch",
             "final_observed_monitor_value", "final_observed_monitor_epoch",
+            "best_observed_monitor_step", "final_observed_monitor_step",
             "number_of_valid_monitor_observations", "stopped_early", "stopping_epoch",
             "pruned", "pruning_epoch",
         ):

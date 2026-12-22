@@ -32,6 +32,7 @@ _SECTION_KEYS = {
         "accelerator", "devices", "epochs", "min_epochs", "precision",
         "gradient_clip_val", "log_every_n_steps", "check_val_every_n_epoch",
         "limit_train_batches", "limit_val_batches", "max_steps",
+        "val_check_interval",
     },
     "early_stopping": {"enabled", "patience", "min_delta"},
     "validation_diagnostics": {

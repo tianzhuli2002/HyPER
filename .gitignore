@@ -39,3 +39,6 @@ configs/representation_transfer/*.env
 .DS_Store
 .vscode/
 .idea/
+
+# Jupyter
+.ipynb_checkpoints/

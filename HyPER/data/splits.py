@@ -17,7 +17,7 @@ CLASSIFICATION_LABEL_FIELD = "label"
 
 
 def dataset_h5_path(root: str | Path, name: str) -> Path:
-    return Path(root) / "raw" / f"{name}.h5"
+    return Path(root) / f"{name}.h5"
 
 
 def _normalise_fraction(value: Any, name: str) -> float:
@@ -170,52 +170,6 @@ def _load_cached(npz_path: Path) -> dict[str, np.ndarray]:
             "val": loaded["val_idx"].astype(np.int64),
             "test": loaded["test_idx"].astype(np.int64),
         }
-
-
-def load_canonical_train_val_only(
-    cache_path: str | Path,
-    *,
-    source_h5_path: str | Path,
-) -> dict[str, Any]:
-    """Load and validate canonical train/val arrays without reading test_idx.
-
-    Tuning uses this deliberately narrow loader.  The held-out array remains an
-    unopened member of the NPZ; its count and hash are retained from the
-    canonical JSON metadata for audit provenance only.
-    """
-    npz_path = Path(cache_path).expanduser().resolve()
-    json_path = npz_path.with_suffix(".json")
-    if not npz_path.is_file() or not json_path.is_file():
-        raise FileNotFoundError(f"Required canonical split pair is missing: {npz_path}, {json_path}")
-    metadata = json.loads(json_path.read_text(encoding="utf-8"))
-    requested_source = str(Path(source_h5_path).expanduser().resolve())
-    if int(metadata.get("schema_version", -1)) != SCHEMA_VERSION:
-        raise RuntimeError(f"Canonical split schema mismatch in {json_path}.")
-    if metadata.get("source_h5_path") != requested_source:
-        raise RuntimeError(
-            f"Canonical split source mismatch: metadata={metadata.get('source_h5_path')}, "
-            f"requested={requested_source}."
-        )
-    with np.load(npz_path, allow_pickle=False) as loaded:
-        train = loaded["train_idx"].astype(np.int64)
-        val = loaded["val_idx"].astype(np.int64)
-    n_events = int(metadata["n_events"])
-    for name, values in (("train", train), ("val", val)):
-        if values.ndim != 1 or len(np.unique(values)) != len(values):
-            raise ValueError(f"Canonical {name} indices must be unique one-dimensional integers.")
-        if np.any(values < 0) or np.any(values >= n_events):
-            raise ValueError(f"Canonical {name} indices are outside [0, {n_events}).")
-        expected_hash = metadata.get("split_index_sha256", {}).get(name)
-        if expected_hash != _index_hash(values):
-            raise RuntimeError(f"Canonical {name} index hash mismatch in {npz_path}.")
-    if np.intersect1d(train, val).size:
-        raise ValueError("Canonical train and validation indices overlap.")
-    return {
-        "indices": {"train": train, "val": val},
-        "metadata": metadata,
-        "cache_path": str(npz_path),
-        "test_array_loaded": False,
-    }
 
 
 def _validate_partition(indices: dict[str, np.ndarray], n_events: int) -> None:

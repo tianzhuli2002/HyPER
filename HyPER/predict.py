@@ -180,8 +180,18 @@ def _format_output(
             common.append(optional)
     if mode == "classifier":
         if "HyPER_CLS_LOGIT" not in raw.columns:
-            raise RuntimeError("Classifier output requested from a model without a classification head.")
-        output = raw[common].copy()
+            raise RuntimeError(
+                "Classifier output requested from a model without a classification head."
+            )
+
+        output = raw[
+            [
+                "source_event_index",
+                "HyPER_CLS_LOGIT",
+                "HyPER_CLS_PROB",
+                "HyPER_CLS_T",
+            ]
+        ].copy()
     elif mode == "raw":
         output = raw.copy()
     else:

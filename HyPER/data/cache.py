@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import hashlib
+import multiprocessing as mp
+from concurrent.futures import ProcessPoolExecutor, wait, FIRST_COMPLETED
 import json
 import os
 import shutil
@@ -10,6 +12,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from torch_geometric.data import Batch
+from tqdm.auto import tqdm
 
 from .dataset import HyPERData, HyPERDataset
 
@@ -31,10 +34,52 @@ def _numpy(value, name):
     return value.detach().cpu().numpy()
 
 
+
+_WORKER_DATASET = None
+
+
+def _init_cache_worker(root, name, config):
+    global _WORKER_DATASET
+
+    torch.set_num_threads(1)
+    _WORKER_DATASET = HyPERDataset(
+        root=root,
+        name=name,
+        config=config,
+    )
+
+
+def _build_cache_chunk(start, end):
+    graphs = _WORKER_DATASET.processing_chunk(start, end)
+
+    if len(graphs) != end - start:
+        raise RuntimeError("Graph builder returned wrong chunk length")
+
+    result = [
+        {
+            key: _numpy(getattr(graph, key), key)
+            for key in ALL
+        }
+        for graph in graphs
+    ]
+
+    return start, end, result
+
+
 class GraphCache:
-    def __init__(self, root, name, config=None, chunk_size=None, force_reload=False):
+    def __init__(
+        self, root, name, config=None, chunk_size=None,
+        force_reload=False, num_workers=None,
+    ):
         self.root = Path(root)
         self.name = str(name)
+        self.num_workers = max(
+            1,
+            int(
+                num_workers if num_workers is not None
+                else os.getenv("HYPER_CACHE_WORKERS", "1")
+            ),
+        )
         self.path = self.root / f"{name}.cache"
         self.chunk_size = max(1, int(chunk_size or os.getenv("HYPER_PREPROCESS_CHUNK_SIZE", "1024")))
         self.config = HyPERDataset._resolve_graph_config(root=str(root), config=config)
@@ -66,6 +111,19 @@ class GraphCache:
         for start in range(0, self.size, self.chunk_size):
             yield start, min(start + self.chunk_size, self.size)
 
+    def _progress_chunks(self, description):
+        with tqdm(
+            total=self.size,
+            desc=description,
+            unit="evt",
+            unit_scale=True,
+            dynamic_ncols=True,
+            mininterval=1.0,
+        ) as progress:
+            for start, end in self._chunks():
+                yield start, end
+                progress.update(end - start)
+
     def _build(self):
         lock = Path(str(self.path) + ".lock")
         try:
@@ -83,30 +141,115 @@ class GraphCache:
                 shutil.rmtree(tmp)
             lock.unlink(missing_ok=True)
 
+    def _constructed_chunks(self):
+        if self.num_workers == 1:
+            for start, end in self._chunks():
+                graphs = self.master.processing_chunk(start, end)
+                if len(graphs) != end - start:
+                    raise RuntimeError("Graph builder returned wrong chunk length")
+                yield start, end, [
+                    {
+                        key: _numpy(getattr(graph, key), key)
+                        for key in ALL
+                    }
+                    for graph in graphs
+                ]
+            return
+
+        # Do not inherit an open HDF5 handle.
+        if self.master.file is not None:
+            self.master.file.close()
+            self.master.file = None
+
+        chunks = iter(self._chunks())
+        max_pending = 2 * self.num_workers
+
+        with ProcessPoolExecutor(
+            max_workers=self.num_workers,
+            mp_context=mp.get_context("fork"),
+            initializer=_init_cache_worker,
+            initargs=(str(self.root), self.name, self.config),
+        ) as executor:
+            pending = set()
+
+            def submit_next():
+                try:
+                    start, end = next(chunks)
+                except StopIteration:
+                    return False
+
+                pending.add(
+                    executor.submit(_build_cache_chunk, start, end)
+                )
+                return True
+
+            for _ in range(max_pending):
+                if not submit_next():
+                    break
+
+            while pending:
+                done, pending = wait(
+                    pending,
+                    return_when=FIRST_COMPLETED,
+                )
+
+                for future in done:
+                    yield future.result()
+                    submit_next()
+
     def _write(self, output):
         counts = {key: np.zeros(self.size, dtype=np.int64) for key in ("node", "edge", "hyper")}
         shapes, dtypes = {}, {}
         index_rows = {"edge_index": 2, "hyperedge_index": 2}
-        print(f"[HyPER] Scanning {self.size} graphs for {self.path}", flush=True)
-        for start, end in self._chunks():
-            graphs = self.master.processing_chunk(start, end)
-            if len(graphs) != end - start:
-                raise RuntimeError("Graph builder returned wrong chunk length")
-            for offset, graph in enumerate(graphs):
-                i = start + offset
-                counts["node"][i] = graph.x.size(0)
-                counts["edge"][i] = graph.edge_index.size(1)
-                counts["hyper"][i] = graph.hyperedge_index.size(1)
-                if graph.hyperedge_index.size(1):
-                    index_rows["hyperedge_index"] = graph.hyperedge_index.size(0)
-                for key in ALL:
-                    value = _numpy(getattr(graph, key), key)
-                    if key not in shapes:
-                        shapes[key], dtypes[key] = tuple(value.shape), value.dtype.str
-                    elif key not in INDICES and value.shape[1:] != shapes[key][1:]:
-                        raise ValueError(f"Inconsistent trailing dimensions for {key}: {value.shape}")
-                    if value.dtype.str != dtypes[key]:
-                        raise TypeError(f"Inconsistent dtype for {key}")
+        print(
+            f"[HyPER] Scanning {self.size} graph dimensions",
+            flush=True,
+        )
+
+        self.master._ensure_file_open()
+
+        # Construct a single graph to determine shapes and dtypes.
+        sample = self.master.processing_chunk(0, 1)[0]
+
+        for key in ALL:
+            value = _numpy(getattr(sample, key), key)
+            shapes[key] = tuple(value.shape)
+            dtypes[key] = value.dtype.str
+
+        # Count candidates using the canonical graph templates.
+        edge_counts = {}
+        hyper_counts = {}
+
+        index_rows["hyperedge_index"] = (
+            3 if self.master.hyperedge_targets else 2
+        )
+
+        for start, end in self._progress_chunks("Scanning dimensions"):
+            mask = self.master._valid_input_object_mask(start, end)
+            n_nodes = mask.sum(axis=1, dtype=np.int64)
+
+            counts["node"][start:end] = n_nodes
+
+            for n in np.unique(n_nodes):
+                n = int(n)
+
+                if n not in edge_counts:
+                    edge_counts[n] = (
+                        self.master._edge_index_template(n).size(1)
+                    )
+
+                    hyper_counts[n] = (
+                        self.master._hyperedge_index_template(n).size(1)
+                        if self.master.hyperedge_targets else 0
+                    )
+
+                selected = n_nodes == n
+
+                counts["edge"][start:end][selected] = edge_counts[n]
+                counts["hyper"][start:end][selected] = hyper_counts[n]
+
+        del sample
+
         ptr = {}
         for key, cnt in counts.items():
             ptr[key] = np.concatenate(([0], np.cumsum(cnt, dtype=np.int64)))
@@ -123,26 +266,79 @@ class GraphCache:
             arrays[key] = np.lib.format.open_memmap(
                 output / f"{key}.npy", mode="w+", dtype=np.dtype(dtypes[key]), shape=shape,
             )
-        print("[HyPER] Writing contiguous graph arrays", flush=True)
-        for start, end in self._chunks():
-            for offset, graph in enumerate(self.master.processing_chunk(start, end)):
-                i = start + offset
-                for key in ALL:
-                    value = _numpy(getattr(graph, key), key)
-                    group = GROUP[key]
-                    if group == "event":
-                        if value.shape[0] != 1:
-                            raise ValueError(f"Expected singleton event dimension for {key}: {value.shape}")
-                        arrays[key][i] = value[0]
-                    elif key in INDICES:
-                        lo, hi = ptr[group][i:i + 2]
-                        if value.shape[1] and value.shape[0] != index_rows[key]:
-                            raise ValueError(f"Inconsistent index rank for {key}")
-                        if hi > lo:
-                            arrays[key][:, lo:hi] = value
-                    else:
-                        lo, hi = ptr[group][i:i + 2]
-                        arrays[key][lo:hi] = value
+        print(
+            f"[HyPER] Writing graph arrays with "
+            f"{self.num_workers} worker(s)",
+            flush=True,
+        )
+
+        with tqdm(
+            total=self.size,
+            desc="Writing graphs",
+            unit="evt",
+            unit_scale=True,
+            dynamic_ncols=True,
+            mininterval=1.0,
+        ) as progress:
+
+            for start, end, graphs in self._constructed_chunks():
+
+                for offset, graph in enumerate(graphs):
+                    i = start + offset
+
+                    # Verify that lightweight scanning agrees
+                    # with actual graph construction.
+                    for group, actual in (
+                        ("node", graph["x"].shape[0]),
+                        ("edge", graph["edge_index"].shape[1]),
+                        ("hyper", graph["hyperedge_index"].shape[1]),
+                    ):
+                        expected = ptr[group][i + 1] - ptr[group][i]
+
+                        if actual != expected:
+                            raise RuntimeError(
+                                f"Graph size mismatch at event {i}: "
+                                f"{group}: {actual} != {expected}"
+                            )
+
+                    for key in ALL:
+                        value = graph[key]
+                        group = GROUP[key]
+
+                        if value.dtype.str != dtypes[key]:
+                            raise TypeError(
+                                f"Inconsistent dtype for {key}"
+                            )
+
+                        if group == "event":
+                            if value.shape[0] != 1:
+                                raise ValueError(
+                                    f"Expected singleton event dimension for {key}"
+                                )
+                            arrays[key][i] = value[0]
+
+                        elif key in INDICES:
+                            lo, hi = ptr[group][i:i + 2]
+
+                            if hi > lo:
+                                if value.shape[0] != index_rows[key]:
+                                    raise ValueError(
+                                        f"Inconsistent index rank for {key}"
+                                    )
+                                arrays[key][:, lo:hi] = value
+
+                        else:
+                            lo, hi = ptr[group][i:i + 2]
+
+                            if value.shape[1:] != shapes[key][1:]:
+                                raise ValueError(
+                                    f"Inconsistent trailing dimensions for {key}"
+                                )
+
+                            arrays[key][lo:hi] = value
+
+                progress.update(end - start)
+
         for array in arrays.values():
             array.flush()
         with open(output / "metadata.json", "w", encoding="utf-8") as f:

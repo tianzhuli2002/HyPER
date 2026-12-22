@@ -20,6 +20,7 @@ dependencies = [
   "torch",
   "torch-geometric",
   "torchmetrics",
+  "tqdm",
 ]
 
 
