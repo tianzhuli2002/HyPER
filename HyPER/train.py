@@ -62,37 +62,39 @@ def run_training(cfg: DictConfig, extra_callbacks=None, logger_name="", return_m
     topology, task = validate_runtime_config(cfg)
     classification_enabled, reconstruction_enabled = task_flags(task)
     tuning_cfg = cfg.get("tuning", {})
-    tuning_enabled = bool(tuning_cfg.get("train_indices_file")) and bool(
-        tuning_cfg.get("validation_indices_file")
-    )
+    tuning_enabled = bool(tuning_cfg.get("enabled", False))
     exploratory_tuning = tuning_enabled and not bool(tuning_cfg.get("checkpointing", False))
     performance_cfg = cfg.get("performance", {})
     validation_diagnostics_cfg = cfg.get("validation_diagnostics", {})
+    dataset_mode = cfg.dataset.get("mode", "random_split")
     validation_subset_path = (
-        tuning_cfg.get("validation_indices_file")
-        if tuning_enabled
-        else cfg.dataset.split.get("cache_path")
+        cfg.dataset.split.get("cache_path")
+        if dataset_mode == "random_split"
+        else None
     )
 
     datamodule = HyPERDataModule(
         root=str(cfg.dataset.root),
         train_set=str(cfg.dataset.train_set),
-        predict_set=str(cfg.dataset.predict_set),
+        val_set=cfg.dataset.get("val_set"),
+        mode=dataset_mode,
+        predict_set=cfg.dataset.get("predict_set"),
         batch_size=int(cfg.dataset.batch_size),
+        validation_batch_size=int(
+            tuning_cfg.get("validation_batch_size", cfg.dataset.batch_size)
+        ) if tuning_enabled else None,
         drop_last=bool(cfg.dataset.drop_last),
         num_workers=int(cfg.dataset.num_workers),
         pin_memory=bool(cfg.dataset.pin_memory),
         persistent_workers=bool(cfg.dataset.persistent_workers),
         prefetch_factor=int(cfg.dataset.prefetch_factor),
         graph_config=graph_config(cfg),
-        split_config=plain(cfg.dataset.split),
+        split_config=plain(cfg.dataset.split) if dataset_mode == "random_split" else None,
         predict_split=cfg.predicting.split,
         source_indices_file=cfg.predicting.source_indices_file,
-        source_h5_path=cfg.dataset.get("source_h5_path"),
+        source_h5_path=cfg.dataset.get("source_h5_path") if dataset_mode == "random_split" else None,
         require_two_event_classes=classification_enabled,
         tuning_mode=tuning_enabled,
-        tuning_train_indices_file=tuning_cfg.get("train_indices_file"),
-        tuning_val_indices_file=tuning_cfg.get("validation_indices_file"),
         seed=seed,
         classification_enabled=classification_enabled,
         reconstruction_enabled=reconstruction_enabled,
@@ -135,8 +137,8 @@ def run_training(cfg: DictConfig, extra_callbacks=None, logger_name="", return_m
     )
     loss_checkpoint = None if exploratory_tuning else callbacks[0]
     if bool(cfg.early_stopping.enabled):
-        monitor = str(tuning_cfg.get("monitor", "val_loss"))
-        mode = str(tuning_cfg.get("direction", "min"))
+        monitor = "val_loss"
+        mode = "min"
         callbacks.append(
             EarlyStopping(
                 monitor=monitor,
@@ -163,8 +165,8 @@ def run_training(cfg: DictConfig, extra_callbacks=None, logger_name="", return_m
         "enable_checkpointing": not exploratory_tuning,
         "log_every_n_steps": int(cfg.trainer.log_every_n_steps),
         "num_sanity_val_steps": 0,
-        "check_val_every_n_epoch": int(cfg.trainer.check_val_every_n_epoch),
-        "enable_progress_bar": False,
+        "check_val_every_n_epoch": cfg.trainer.check_val_every_n_epoch,
+        "enable_progress_bar": True,
         "gradient_clip_val": float(cfg.trainer.gradient_clip_val),
         "limit_val_batches": cfg.trainer.limit_val_batches,
     }
@@ -172,7 +174,16 @@ def run_training(cfg: DictConfig, extra_callbacks=None, logger_name="", return_m
         trainer_kwargs["limit_train_batches"] = cfg.trainer.limit_train_batches
     if cfg.trainer.get("max_steps") is not None:
         trainer_kwargs["max_steps"] = int(cfg.trainer.max_steps)
+    if cfg.trainer.get("val_check_interval") is not None:
+        trainer_kwargs["val_check_interval"] = cfg.trainer.val_check_interval
+
+    if cfg.trainer.get("min_epochs") is not None:
+        trainer_kwargs["min_epochs"] = int(cfg.trainer.min_epochs)
+
     trainer = pl.Trainer(**trainer_kwargs)
+
+    if trainer.logger is not None:
+        print(f"[HyPER] Training log version: version_{trainer.logger.version}", flush=True)
 
     resume = cfg.training.resume_from_checkpoint
     if resume is not None and str(resume).strip():

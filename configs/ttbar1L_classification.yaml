@@ -1,108 +1,100 @@
 topology: ttbar1L
-task: classification
-
 general:
   seed: 42
-
 dataset:
-  root: /net/scratch/w00238tl/HyPER/local/graph_dbs/ttbar1L
-  source_h5_path: /net/scratch/w00238tl/HyPER/local/data/ttbar1L/training_dataset_even.h5
-  train_set: training_dataset_even
-  predict_set: training_dataset_even
-  batch_size: 4096
+  mode: random_split
+  root: /data/sdellasa/phenoReco/ntuples/HyPER_h5
+  source_h5_path: /data/sdellasa/phenoReco/ntuples/HyPER_h5/SignalPlusBackground_train.h5
+  train_set: SignalPlusBackground_train
+  predict_set: SignalPlusBackground_test
+  batch_size: 1024
   drop_last: true
   num_workers: 11
   pin_memory: true
   persistent_workers: true
   prefetch_factor: 2
   split:
-    train_fraction: 0.8
-    val_fraction: 0.1
-    test_fraction: 0.1
+    train_fraction: 0.8888888888888888
+    val_fraction: 0.1111111111111111
+    test_fraction: 0.0
     stratify: true
     seed: 42
-    cache_path: /net/scratch/w00238tl/HyPER/local/data/splits/ttbar1L_full_schema4.npz
+    cache_path: /data/sdellasa/phenoReco/ntuples/HyPER_h5/optuna/canonical_split.npz
     require_existing: true
-
 model:
   message_feats: 128
   contraction_feats: 192
-  dropout: 0.054507547758712596
+  dropout: 0.05
   num_message_passing_layers: 3
-
 optimizer:
-  learning_rate: 0.000958651413182872
-  weight_decay: 0.000022909784503368023
-
+  learning_rate: 0.001
+  weight_decay: 2.0e-05
 lr_scheduler:
   factor: 0.5
   patience: 5
-  min_lr: 0.000001
+  min_lr: 1.0e-06
   frequency: 2
-
 input:
-  padding: 23
+  padding: 12
   nodes:
     JET: 1
     LEPTON: 2
     MET: 3
   node_features:
-    - e
-    - eta
-    - phi
-    - pt
-    - btag
-    - charge
-    - id
+  - e
+  - eta
+  - phi
+  - pt
+  - btag
+  - charge
+  - id
   node_feature_transforms:
     phi: sincos
   node_transforms:
-    - torch.log(x)
-    - x
-    - x
-    - x
-    - torch.log(x)
-    - x/6
-    - x
-    - x/4
+  - torch.log(x)
+  - x
+  - x
+  - x
+  - torch.log(x)
+  - x/6
+  - x
+  - x/4
   edge_features:
-    - delta_eta
-    - delta_phi
-    - delta_R
-    - M2
+  - delta_eta
+  - delta_phi
+  - delta_R
+  - M2
   global_features:
-    - njet
-    - nBJets_90
-    - nBJets_85
-    - nBJets_77
-    - nBJets_70
-    - nBJets_65
+  - njet
+  - njet_q1
+  - njet_q2
+  - njet_q3
+  - njet_q4
+  - njet_q5
   global_transforms:
-    - x/8
-    - x/8
-    - x/8
-    - x/8
-    - x/8
-    - x/8
-
+  - x/8
+  - x/8
+  - x/8
+  - x/8
+  - x/8
+  - x/8
 target:
   edge:
     Wlep:
-      - 2-1
-      - 3-1
+    - 2-1
+    - 3-1
     Whad:
-      - 1-3
-      - 1-4
+    - 1-3
+    - 1-4
   hyperedge:
     tlep:
-      - 1-1
-      - 2-1
-      - 3-1
+    - 1-1
+    - 2-1
+    - 3-1
     thad:
-      - 1-2
-      - 1-3
-      - 1-4
-
+    - 1-2
+    - 1-3
+    - 1-4
 trainer:
   accelerator: gpu
   devices: 1
@@ -113,27 +105,19 @@ trainer:
   check_val_every_n_epoch: 1
   limit_train_batches: null
   limit_val_batches: 1.0
-
 early_stopping:
   enabled: true
   patience: 20
-
 validation_diagnostics:
   role_ranking_enabled: false
   classification_metrics_enabled: false
   every_n_epochs: 1
   max_events: null
-
-paths:
-  savedir: HyPER_logs
-  training_manifest: null
-
 training:
   resume_from_checkpoint: null
-
 predicting:
-  accelerator: cpu
-  split: test
+  accelerator: gpu
+  split: null
   checkpoint: null
   save_as: null
   batch_size: 1024
@@ -143,8 +127,11 @@ predicting:
   memory_log_every_batches: 500
   overwrite: false
   include_raw: false
-
 onnx_export:
   accelerator: cpu
   checkpoint: null
-  save_as: HyPER.onnx
+  save_as: null
+task: classification
+paths:
+  savedir: /data/sdellasa/phenoReco/ntuples/HyPER_h5/optuna/logs/classification
+  training_manifest: null

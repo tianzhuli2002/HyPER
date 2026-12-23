@@ -180,8 +180,18 @@ def _format_output(
             common.append(optional)
     if mode == "classifier":
         if "HyPER_CLS_LOGIT" not in raw.columns:
-            raise RuntimeError("Classifier output requested from a model without a classification head.")
-        output = raw[common].copy()
+            raise RuntimeError(
+                "Classifier output requested from a model without a classification head."
+            )
+
+        output = raw[
+            [
+                "source_event_index",
+                "HyPER_CLS_LOGIT",
+                "HyPER_CLS_PROB",
+                "HyPER_CLS_T",
+            ]
+        ].copy()
     elif mode == "raw":
         output = raw.copy()
     else:
@@ -207,11 +217,15 @@ def _format_output(
         output["selected_reconstruction_local_indices"] = selected_indices
         output["selected_reconstruction_scores"] = selected_scores
 
-    truth_rows = [
-        _role_truth(truth_ids, node_types, topology_name)
-        for truth_ids, node_types in zip(output["node_truth_ids"], output["node_types"])
-    ]
-    output = pd.concat([output.reset_index(drop=True), pd.DataFrame(truth_rows)], axis=1)
+    if mode != "classifier":
+        truth_rows = [
+            _role_truth(truth_ids, node_types, topology_name)
+            for truth_ids, node_types in zip(output["node_truth_ids"], output["node_types"])
+        ]
+        output = pd.concat(
+            [output.reset_index(drop=True), pd.DataFrame(truth_rows)],
+            axis=1,
+        )
     output.insert(0, "prediction_row_index", range(start, start + len(output)))
     output.insert(1, "prediction_split", split)
     output.insert(2, "source_dataset_name", dataset_name)
@@ -251,13 +265,14 @@ def _manifest(
     topology: str,
     task: str,
 ) -> dict:
-    configured_source = cfg.dataset.get("source_h5_path")
+    mode = cfg.dataset.get("mode", "random_split")
+    configured_source = cfg.dataset.get("source_h5_path") if mode == "random_split" else None
     source_h5 = (
         Path(str(configured_source)).expanduser().resolve()
         if configured_source is not None and str(configured_source).strip()
-        else (Path(str(cfg.dataset.root)) / "raw" / f"{cfg.dataset.predict_set}.h5").resolve()
+        else (Path(str(cfg.dataset.root)) / f"{cfg.dataset.predict_set}.h5").resolve()
     )
-    index_file = cfg.predicting.source_indices_file
+    index_file = cfg.predicting.source_indices_file if mode == "random_split" else None
     index_hash = None
     if index_file is not None:
         indices = np.load(str(index_file), allow_pickle=False).astype(np.int64, copy=False)
@@ -319,7 +334,9 @@ def Predict(cfg: DictConfig) -> None:
     device = torch.device("cuda:0" if accelerator in {"gpu", "cuda"} and torch.cuda.is_available() else "cpu")
     datamodule = HyPERDataModule(
         root=str(cfg.dataset.root),
-        train_set=str(cfg.dataset.train_set) if cfg.predicting.split is not None else None,
+        train_set=str(cfg.dataset.train_set),
+        val_set=cfg.dataset.get("val_set"),
+        mode=cfg.dataset.get("mode", "random_split"),
         predict_set=str(cfg.dataset.predict_set),
         batch_size=int(cfg.predicting.batch_size),
         drop_last=False,
@@ -328,10 +345,10 @@ def Predict(cfg: DictConfig) -> None:
         persistent_workers=bool(cfg.dataset.persistent_workers),
         prefetch_factor=int(cfg.dataset.prefetch_factor),
         graph_config=graph_config(cfg),
-        split_config=plain(cfg.dataset.split),
+        split_config=plain(cfg.dataset.split) if cfg.dataset.get("mode", "random_split") == "random_split" else None,
         predict_split=cfg.predicting.split,
         source_indices_file=cfg.predicting.source_indices_file,
-        source_h5_path=cfg.dataset.get("source_h5_path"),
+        source_h5_path=cfg.dataset.get("source_h5_path") if cfg.dataset.get("mode", "random_split") == "random_split" else None,
         require_two_event_classes=classification_enabled,
         seed=int(cfg.general.seed),
     )

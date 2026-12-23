@@ -23,6 +23,8 @@ dependencies:
     - h5py
     - torch-hep==0.0.4
     - hydra-core
+    - optuna
+    - tqdm
     - rich
     - onnx
     - onnxruntime==1.18
